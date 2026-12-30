@@ -9,7 +9,14 @@ from homeassistant.helpers.event import async_track_time_interval
 from .client import AquaConnectClient, AquaConnectError
 from .coordinator import MENU_CHECK, AquaConnectConfigEntry, AquaConnectCoordinator
 
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.BUTTON, Platform.CLIMATE, Platform.SENSOR, Platform.SWITCH]
+PLATFORMS = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.CLIMATE,
+    Platform.SELECT,
+    Platform.SENSOR,
+    Platform.SWITCH,
+]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: AquaConnectConfigEntry) -> bool:

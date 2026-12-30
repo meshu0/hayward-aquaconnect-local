@@ -54,7 +54,7 @@ class Thermostat(AquaConnectEntity, ClimateEntity):
         )
         # ponytail: Hayward's usual 65-104 °F range; the controller enforces its own limits.
         celsius = self._setpoint.unit == "°C"
-        self._attr_temperature_unit = (
+        self._attr_native_temperature_unit = (
             UnitOfTemperature.CELSIUS if celsius else UnitOfTemperature.FAHRENHEIT
         )
         self._attr_min_temp, self._attr_max_temp = (18, 40) if celsius else (65, 104)
@@ -64,12 +64,12 @@ class Thermostat(AquaConnectEntity, ClimateEntity):
         return self.coordinator.setpoints[self._page]
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         reading = self.coordinator.reading(f"{self._setpoint.body} Temp")
         return reading.value if reading else None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         return self._setpoint.value
 
     @property

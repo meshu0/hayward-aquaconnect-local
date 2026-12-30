@@ -1,6 +1,7 @@
 """Readings, modes and schedules. Each reading or schedule gets a sensor when first seen."""
 
 from datetime import datetime
+from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import EntityCategory
@@ -8,7 +9,12 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .client import Key
-from .coordinator import AquaConnectConfigEntry, AquaConnectCoordinator, AquaConnectEntity
+from .coordinator import (
+    WATER_TEMPS,
+    AquaConnectConfigEntry,
+    AquaConnectCoordinator,
+    AquaConnectEntity,
+)
 
 
 async def async_setup_entry(
@@ -35,7 +41,10 @@ async def async_setup_entry(
     def add_new() -> None:
         if new := coordinator.reading_names - added:
             added.update(new)
-            async_add_entities(ReadingSensor(coordinator, name) for name in sorted(new))
+            async_add_entities(
+                (WaterTemp if name in WATER_TEMPS else ReadingSensor)(coordinator, name)
+                for name in sorted(new)
+            )
         for name, windows in coordinator.schedules.items():
             for kind in (Schedule, NextChange) if windows else (Schedule,):
                 sensor = kind(coordinator, name)
@@ -60,13 +69,27 @@ class ReadingSensor(AquaConnectEntity, SensorEntity):
             self._attr_suggested_display_precision = 1 if unit == "g/L" else 0
             if unit in ("°F", "°C"):
                 self._attr_device_class = SensorDeviceClass.TEMPERATURE
-            elif unit == "h":
+            elif unit in ("V", "A"):
+                self._attr_device_class = (
+                    SensorDeviceClass.VOLTAGE if unit == "V" else SensorDeviceClass.CURRENT
+                )
+                self._attr_suggested_display_precision = 2
+            elif unit in ("h", "min"):
                 self._attr_device_class = SensorDeviceClass.DURATION
 
     @property
     def native_value(self) -> float | str | None:
         reading = self.coordinator.reading(self._reading)
         return reading.value if reading else None
+
+
+class WaterTemp(ReadingSensor):
+    """Unknown unless the pump is circulating this body; attributes keep the last good reading."""
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        value, when = self.coordinator.last_water.get(self._reading, (None, None))
+        return {"last_reading": value, "last_measured": when}
 
 
 class CurrentMode(AquaConnectEntity, SensorEntity):
@@ -138,7 +161,7 @@ class Messages(AquaConnectEntity, SensorEntity):
 
     @property
     def native_value(self) -> str:
-        idle = "Check System" if self.coordinator.data.check_system else "OK"
+        idle = "Check System" if self.coordinator.check_system else "OK"
         return ("; ".join(self.coordinator.messages) or idle)[:255]
 
 

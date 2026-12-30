@@ -27,7 +27,7 @@ class CheckSystem(AquaConnectEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        return self.coordinator.data.check_system
+        return self.coordinator.check_system
 
 
 class Mode(AquaConnectEntity, BinarySensorEntity):

@@ -7,10 +7,10 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
-from custom_components.aquaconnect_local import client as client_mod
+from custom_components.aquaconnect_local import client as client_mod, coordinator as coordinator_mod
 from custom_components.aquaconnect_local.client import AquaConnectClient, AquaConnectError, parse_setpoint, parse_status
 from custom_components.aquaconnect_local.coordinator import (
-    DOMAIN, Window, next_change, parse_message, parse_reading, parse_schedules,
+    DOMAIN, Reading, Window, next_change, parse_cell, parse_message, parse_reading, parse_schedules,
 )
 
 INDEX = (Path(__file__).parent / "index.html").read_text(encoding="latin-1")
@@ -31,6 +31,10 @@ class Device:
         self.drop = None  # ignore the next press of this key
         self.drop_menu = 0  # ignore this many MENU presses made outside the title pages
         self.hijack = False  # someone presses RIGHT at the panel while we adjust
+        self.drop_equipment = 0  # ignore this many equipment presses
+        self.spa = False
+        self.pump = True
+        self.check = "5"
         self.stuck = self.down = self.press_times_out = False
 
     MENUS = ("Default", "Settings", "Timers", "Diagnostic", "Configuration")
@@ -99,12 +103,17 @@ class Device:
                 self.navigate(body[6:8])
                 return ""
             self.presses.append(body)
+            if self.drop_equipment:
+                self.drop_equipment -= 1
+                return ""
+            if body == "KeyId=07&":  # this controller alternates Pool and Spa, never Spillover
+                self.spa = not self.spa
             if body == "KeyId=09&" and not self.stuck:
                 self.lights = "S" if self.lights == "C" else "C"
             if self.press_times_out:
                 raise AquaConnectError("timeout")
             return ""
-        return page(*self.display(), f"TE{self.lights}T4C333335")
+        return page(*self.display(), f"{'E' if self.spa else 'T'}{'E' if self.pump else 'D'}{self.lights}T4C33333{self.check}")
 
 
 @pytest.fixture
@@ -121,6 +130,7 @@ def device(monkeypatch):
 
     monkeypatch.setattr(AquaConnectClient, "_request", request)
     monkeypatch.setattr(client_mod.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(coordinator_mod, "WATER_SETTLE", 0)
     return dev
 
 
@@ -154,8 +164,6 @@ async def test_equipment_is_discovered(hass, entry):
     }
     assert states["binary_sensor.aquaconnect_pool_mode"] == "on"
     assert states["binary_sensor.aquaconnect_spa_mode"] == "off"
-    assert states["binary_sensor.aquaconnect_check_system"] == "on"
-    assert states["sensor.aquaconnect_system_messages"] == "Check System"
     assert float(states["sensor.aquaconnect_pool_temp"]) == 74 or hass.config.units.temperature_unit == "°C"
     button = er.async_get(hass).async_get("button.aquaconnect_next_mode_pool_spa_spillover")
     assert button.disabled
@@ -184,11 +192,76 @@ async def test_switch_presses_once_and_only_when_needed(hass, entry, device):
     assert hass.states.get("switch.aquaconnect_lights").state == "off"
 
 
-async def test_ignored_press_is_an_error_and_is_not_repeated(hass, entry, device):
+async def test_dropped_press_is_repeated_once(hass, entry, device):
+    device.drop_equipment = 1
+    await call(hass, "turn_on")
+    assert len(device.presses) == 2 and device.lights == "S"
     device.stuck = True
     with pytest.raises(HomeAssistantError):
-        await call(hass, "turn_on")
-    assert len(device.presses) == 1
+        await call(hass, "turn_off")
+    assert len(device.presses) == 4
+
+
+async def test_mode_select(hass, entry, device):
+    entity = "select.aquaconnect_set_mode_pool_spa_spillover"
+
+    async def select(option):
+        await hass.services.async_call(
+            "select", "select_option", {"entity_id": entity, "option": option}, blocking=True
+        )
+
+    assert hass.states.get(entity).state == "Pool"
+    device.drop_equipment = 1
+    await select("Spa")
+    assert hass.states.get(entity).state == "Spa" and len(device.presses) == 2
+    await select("Spa")
+    assert len(device.presses) == 2
+    with pytest.raises(HomeAssistantError, match="does not offer"):
+        await select("Spillover")
+    assert device.spa and len(device.presses) == 4  # came back to where it started
+
+
+async def test_water_temperature_needs_flow_and_time(hass, entry, device, freezer, monkeypatch):
+    monkeypatch.setattr(coordinator_mod, "WATER_SETTLE", 120)
+    hass.config.units = US_CUSTOMARY_SYSTEM
+
+    async def after(seconds, line1=None):
+        if line1:
+            device.lcd = (line1, "&nbsp;")
+        freezer.tick(seconds)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        device.menu = 0  # a due menu read may have run; the rotation then resumes
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        return hass.states.get("sensor.aquaconnect_pool_temp")
+
+    assert float((await after(121)).state) == 74
+    device.pump = False
+    pool = await after(2)  # still displayed, but no longer trustworthy
+    assert pool.state == "unknown" and pool.attributes["last_reading"] == 74
+    assert pool.attributes["last_measured"] is not None
+    device.pump = True
+    assert (await after(2, "Pool Temp 60&#176F")).state == "unknown"
+    assert (await after(110)).state == "unknown"
+    assert float((await after(12)).state) == 60
+    device.spa = True
+    assert (await after(2, "Spa Temp 61&#176F")).state == "unknown"
+    assert hass.states.get("sensor.aquaconnect_spa_temp") is None
+    assert (await after(121)).state == "unknown"
+    assert float(hass.states.get("sensor.aquaconnect_spa_temp").state) == 61
+
+
+async def test_check_system_ignores_short_flashes(hass, entry, device, freezer):
+    async def state(check, seconds):
+        device.check = check
+        freezer.tick(seconds)
+        await entry.runtime_data.async_refresh()
+        return hass.states.get("binary_sensor.aquaconnect_check_system").state
+
+    assert await state("3", 2) == "off"
+    assert await state("5", 2) == "off"
+    assert await state("5", 11) == "on"
+    assert await state("3", 2) == "off"
 
 
 async def set_temp(hass, body, temperature, **extra):
@@ -341,6 +414,11 @@ def test_parsing():
     assert (status.line1, status.line2, status.leds[4], status.check_system) == ("Pool Temp 74°F", "", "on", True)
     assert not parse_status(page("a", "b", "TEST4C333333")).check_system
     assert parse_reading("Filter Speed", "80% Speed1")[1].value == 80
+    assert parse_reading("Filter Speed", "Off")[1].value == 0
+    assert parse_reading("Spa-CountDn", "3:45 remaining") == ("Spa Time Remaining", Reading(225, "min"))
+    assert parse_cell(parse_status(page("-28.17V -2.99A", "76&#176F 3000 PPM", "TEST4C333333"))) == {
+        "Cell Voltage": Reading(28.17, "V"), "Cell Current": Reading(2.99, "A"),
+    }
     assert parse_reading("Wednesday", "10:18A") is None
     assert parse_message("Filter", "VSP Comm Error") == "Filter: VSP Comm Error"
     assert parse_message("Lights", "Turned On") is None

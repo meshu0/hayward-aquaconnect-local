@@ -20,23 +20,31 @@ Equipment is read from the box, so there is nothing to map.
 - **Switches** for everything with its own button (Filter, Lights, Heater, Valve, Aux...).
 - **Pool and spa thermostats** with current and target temperature. Off/Heat is the heater's own
   button, so if the pool and spa share a heater, turning one off turns off both.
-- **Pool / Spa / Spillover mode** sensors. One physical button cycles these, so they are not
-  switches. A "Next Mode" button exists but is disabled by default, because it can move valves.
+- **Pool / Spa / Spillover mode** sensors, one for each.
 - **Readings** from the display: temperatures, salt, chlorinator, filter speed, heater status.
   Each appears the first time the controller shows it, usually within a minute.
-- **Mode**: Pool, Spa or Spillover, as one sensor.
+- **Set Mode**: choose Pool, Spa or Spillover. The controller stops the pump while the valves move, and
+  it can take a few minutes to settle. A mode your controller does not offer gives an error.
+- **Mode**: the current mode, as a sensor. In spa mode, **Spa Time Remaining** shows the
+  controller's spa countdown.
 - **Schedules**: the programmed run times, for example "10:15 AM – 10:00 PM at 80%", and
   **Next Change**, the time it next switches (the `action` attribute says on or off).
-- **Menu readings**: chlorinator status and spa percentage, super chlorinate, flow switch, cell
+- **Menu readings**: chlorinator status, cell voltage and current, spa percentage, super chlorinate, flow switch, cell
   temperature, instant salt, software version.
 - **Check System** and **System Messages**, for example "Low Salt".
 
 ## Good to know
 
-- The buttons are toggles. A switch reads the current state, presses once only if needed, and
-  waits for the controller to confirm. If it does not confirm, you get an error, never a second press.
+- Requires Home Assistant 2026.12 or newer.
+- The buttons are toggles, and the box ignores some presses. A switch reads the current state, presses
+  only if needed, and waits for the controller to confirm. It presses once more only after 8 seconds
+  without any change, then gives an error.
+- Check System must stay lit for 10 seconds to count; the light can flash briefly without a message.
 - A blinking indicator counts as on. The `indicator` attribute shows `on`, `off` or `blink`.
-- A reading becomes unknown after 10 minutes off the display (pool temperature with the pump off).
+- One sensor in the pipe measures both pool and spa. Each temperature is therefore known only while the
+  pump runs in that mode, starting 2 minutes after a change. The `last_reading` and `last_measured`
+  attributes keep the previous good value.
+- Other readings become unknown after 10 minutes off the display.
 - The heater switch enables or disables the heater; it does not mean the heater is firing.
 - Settings and schedules are read at startup and every 6 hours, diagnostics every hour. The
   controller's display shows the menu meanwhile (10-30 seconds each), and commands wait their turn.
@@ -50,4 +58,4 @@ Equipment is read from the box, so there is nothing to map.
 
 ## Tests
 
-`pip install pytest-homeassistant-custom-component && pytest`
+`pip install pytest-homeassistant && pytest`

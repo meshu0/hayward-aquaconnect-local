@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Coroutine
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 import re
 import time
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -38,6 +40,12 @@ READING_TTL = 600  # e.g. pool temperature is not displayed while the pump is of
 MENU_REFRESH = {"Settings": 6 * 3600, "Timers": 6 * 3600, "Diagnostic": 3600}
 MENU_CHECK = timedelta(minutes=15)  # how often to see if a refresh is due
 MESSAGE_TTL = 150  # a few rotations
+CHECK_SYSTEM_DELAY = 10  # the light flashes for 2 s now and then without any message
+# The one water sensor sits in the pipe, so it is right only for the body the pump is circulating,
+# and only once the water left over from before has been flushed past it.
+WATER_TEMPS = ("Pool Temp", "Spa Temp")
+WATER_SETTLE = 120
+SPA_COUNTDOWN = "Spa Time Remaining"
 
 _DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _NUMBER = re.compile(r"(-?\d+(?:\.\d+)?)\s*(°F|°C|PPM|g/L|%)", re.I)
@@ -53,6 +61,10 @@ class Reading:
 
 def parse_reading(line1: str, line2: str) -> tuple[str, Reading] | None:
     """Turn a display page into (name, reading), or None if it is not a known reading."""
+    if re.match(r"Spa-?\s?CountD", line1, re.I):
+        if not (match := re.match(r"(\d+):(\d\d)", line2)):
+            return None
+        return SPA_COUNTDOWN, Reading(int(match[1]) * 60 + int(match[2]), "min")
     if match := re.fullmatch(r"((?:Pool|Spa|Air) Temp)\s+(.+)", line1, re.I):
         name, text = match.groups()
     elif re.fullmatch(
@@ -63,10 +75,19 @@ def parse_reading(line1: str, line2: str) -> tuple[str, Reading] | None:
         return None
     if re.match("heater", name, re.I):
         return (f"{name} Status", Reading(text, None)) if text else None
+    if name.lower() == "filter speed" and text.lower() == "off":
+        return "Filter Speed", Reading(0, "%")
     if not (match := _NUMBER.search(text)):
         return None
     unit = {"°f": "°F", "°c": "°C", "ppm": "ppm", "g/l": "g/L", "%": "%"}[match[2].lower()]
     return name.title(), Reading(float(match[1]), unit)
+
+
+def parse_cell(status: Status) -> dict[str, Reading]:
+    """Cell voltage and current. The sign is the polarity, which reverses to clean the cell."""
+    match = re.search(r"(-?[\d.]+)V\s+(-?[\d.]+)A", f"{status.line1} {status.line2}")
+    volts, amps = (abs(float(v)) for v in match.groups()) if match else (0.0, 0.0)
+    return {"Cell Voltage": Reading(volts, "V"), "Cell Current": Reading(amps, "A")}
 
 
 def parse_menu_reading(menu: str, status: Status, first: bool) -> tuple[str, Reading] | None:
@@ -181,6 +202,10 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self.keys = keys
         self._readings: dict[str, tuple[float, Reading]] = {}
         self._messages: dict[str, float] = {}
+        self._check_since: float | None = None
+        self._circulating: set[str] = set()  # the pump and the modes that are lit
+        self._circulating_since = 0.0
+        self.last_water: dict[str, tuple[float | str, datetime]] = {}  # last good readings
         self.setpoints: dict[str, Setpoint] = {}
         self._menu_values: dict[str, Reading] = {}  # kept until the menu is read again
         self._menu_read: dict[str, float] = {}
@@ -197,9 +222,27 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
 
     def _remember(self, status: Status) -> None:
         now = time.monotonic()
+        if not status.check_system:
+            self._check_since = None
+        elif self._check_since is None:
+            self._check_since = now
         if setpoint := parse_setpoint(status):  # also catches changes made by hand
             self.setpoints[setpoint.page] = setpoint
-        if found := parse_reading(status.line1, status.line2):
+        lit = {
+            k.name
+            for k in self.keys
+            if (k.shared or k.name == "Filter") and status.leds[k.index] in ("on", "blink")
+        }
+        if lit != self._circulating:
+            self._circulating, self._circulating_since = lit, now
+            for name in WATER_TEMPS:
+                if old := self._readings.pop(name, None):
+                    age = timedelta(seconds=now - old[0])
+                    self.last_water[name] = (old[1].value, dt_util.now() - age)
+        settled = "Filter" in lit and now - self._circulating_since >= WATER_SETTLE
+        if (found := parse_reading(status.line1, status.line2)) and (
+            settled or found[0] not in WATER_TEMPS
+        ):
             self._readings[found[0]] = (now, found[1])
         if status.line1 in _DAYS and (minute := parse_clock(status.line2)) is not None:
             self._set_clock(_DAYS.index(status.line1) * 1440 + minute)
@@ -232,17 +275,29 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
 
     def reading(self, name: str) -> Reading | None:
         seen, reading = self._readings.get(name, (0.0, None))
-        if reading and time.monotonic() - seen < READING_TTL:
+        ttl = MESSAGE_TTL if name == SPA_COUNTDOWN else READING_TTL
+        if reading and time.monotonic() - seen < ttl:
             return reading
         return self._menu_values.get(name)
+
+    @property
+    def check_system(self) -> bool:
+        since = self._check_since
+        return since is not None and time.monotonic() - since >= CHECK_SYSTEM_DELAY
 
     @property
     def messages(self) -> list[str]:
         return sorted(self._messages)
 
     async def async_set_state(self, key: Key, on: bool) -> None:
+        await self._command(self.client.set_state(key, on))
+
+    async def async_set_mode(self, keys: list[Key], target: Key) -> None:
+        await self._command(self.client.set_mode(keys, target))
+
+    async def _command(self, action: Coroutine[Any, Any, Status]) -> None:
         try:
-            status = await self.client.set_state(key, on)
+            status = await action
         except AquaConnectError as err:
             raise HomeAssistantError(str(err)) from err
         self._remember(status)
@@ -265,6 +320,8 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
                     self.setpoints[setpoint.page] = setpoint
                 if found := parse_menu_reading(menu, page, i == 0):
                     self._menu_values[found[0]] = found[1]
+                if menu == "Diagnostic" and i == 0:
+                    self._menu_values |= parse_cell(page)
             if menu == "Timers":
                 self.schedules = parse_schedules(pages)
             self.async_update_listeners()

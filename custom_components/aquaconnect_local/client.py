@@ -149,29 +149,64 @@ class AquaConnectClient:
         async with self._lock:
             await self._press(key.code)
 
-    async def set_state(self, key: Key, on: bool, tries: int = 16, delay: float = 0.5) -> Status:
-        """Press at most once, then wait for the controller to confirm."""
+    async def _press_and_check(self, code: str, done, tries: int = 16) -> Status | None:
+        """Press once and wait for done(). None if the controller never showed it."""
+        try:
+            await self._press(code)
+        except AquaConnectError:
+            pass  # the press may still have landed; the LEDs decide
+        for _ in range(tries):
+            await asyncio.sleep(0.5)
+            status = await self._status()
+            if done(status):
+                return status
+        return None
+
+    async def set_state(self, key: Key, on: bool) -> Status:
+        """Press only if needed, and wait for the controller to confirm."""
+
+        def done(status: Status) -> bool:
+            led = status.leds[key.index]
+            return led is not None and (led != "off") == on
+
         async with self._lock:
             status = await self._status()
-            led = status.leds[key.index]
-            if led is None:
+            if status.leds[key.index] is None:
                 raise AquaConnectError(f"{key.name}: current state unknown, button not pressed")
-            if (led != "off") == on:
+            if done(status):
                 return status
-            try:
-                await self._press(key.code)
-            except AquaConnectError:
-                pass  # the press may still have landed; the LED decides
-            for _ in range(tries):
-                await asyncio.sleep(delay)
-                status = await self._status()
-                led = status.leds[key.index]
-                if led is not None and (led != "off") == on:
+            # The box drops about 1 press in 10. A press that lands shows within a second, so
+            # after 8 s of readings without a change it is safe to press once more.
+            for _ in range(2):
+                if confirmed := await self._press_and_check(key.code, done):
+                    return confirmed
+            raise AquaConnectError(f"{key.name}: pressed twice, but the controller did not react")
+
+    async def set_mode(self, keys: list[Key], target: Key) -> Status:
+        """Step the button shared by keys until target is lit."""
+
+        def lit(status: Status) -> set[str]:
+            return {k.name for k in keys if status.leds[k.index] in ("on", "blink")}
+
+        async with self._lock:
+            status = await self._status()
+            if not (start := lit(status)):
+                raise AquaConnectError("Current mode unknown, button not pressed")
+            for _ in keys:
+                now = lit(status)
+                if target.name in now:
                     return status
-            raise AquaConnectError(
-                f"{key.name}: pressed once, but the controller still shows '{led}' "
-                f"({status.line1} {status.line2})"
-            )
+                for _attempt in range(2):
+                    if moved := await self._press_and_check(
+                        target.code, lambda s: lit(s) and lit(s) != now
+                    ):
+                        break
+                else:
+                    raise AquaConnectError("Mode button pressed twice, but nothing changed")
+                status = moved
+                if lit(status) == start:
+                    break  # full circle
+            raise AquaConnectError(f"The controller does not offer {target.name} from this button")
 
     # --- Settings menu. The caller holds the lock for the whole visit. ---
 
