@@ -253,8 +253,9 @@ class AquaConnectClient:
         """Press once and wait for the display to settle on a page that satisfies done()."""
         # The box silently drops some presses (3 of about 35 in testing). An effect normally shows
         # within a second, so after 4+ seconds without one it is safe to press once more:
-        # these keys show their exact result, unlike the equipment toggles.
-        for _attempt in range(2):
+        # these keys show their exact result, unlike the equipment toggles. MENU and RIGHT change
+        # nothing, so they get more tries: a long menu often meets two lost presses in a row.
+        for _attempt in range(5 if code in (MENU, RIGHT) else 2):
             await self._press(code)
             last = None
             for _ in range(12):

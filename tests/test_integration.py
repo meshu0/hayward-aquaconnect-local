@@ -29,6 +29,7 @@ class Device:
         self.menu = self.item = 0
         self.heat = {"Spa Heater1": 104, "Pool Heater1": 86}
         self.drop = None  # ignore the next press of this key
+        self.drop_right = 0  # ignore this many RIGHT presses on the third page
         self.drop_menu = 0  # ignore this many MENU presses made outside the title pages
         self.hijack = False  # someone presses RIGHT at the panel while we adjust
         self.drop_equipment = 0  # ignore this many equipment presses
@@ -83,6 +84,9 @@ class Device:
             return
         if self.drop == code:
             self.drop = None
+            return
+        if code == "01" and self.item == 3 and self.drop_right:
+            self.drop_right -= 1
             return
         if code == "02":
             # 5 is the "Default Menu" title page, before the normal rotation resumes
@@ -345,12 +349,12 @@ async def test_lost_menu_press_is_repeated(entry, device, lost):
     assert device.heat == {"Spa Heater1": 104, "Pool Heater1": 83} and device.drop is None
 
 
-@pytest.mark.parametrize("lost", [2, 6])
+@pytest.mark.parametrize("lost", [2, 15])
 async def test_menu_is_left_even_if_exit_presses_are_lost(entry, device, lost):
     client = entry.runtime_data.client
     device.drop_menu = lost
     await client.read_menu("Settings")
-    assert device.menu == (5 if lost == 2 else 1)  # 6 lost: stranded in Settings
+    assert device.menu == (5 if lost == 2 else 1)  # 15 lost: stranded in Settings
     assert await setpoints(client) == [104, 86]  # not mistaken for a person
     assert device.menu == 5
 
@@ -457,6 +461,18 @@ async def test_failed_menu_read_is_retried_soon_then_rarely(entry, freezer, monk
     assert await reads_after(30) == 1
     assert await reads_after(60) == 0
     assert await reads_after(900) == 1
+
+
+@pytest.mark.parametrize(("lost", "readable"), [(4, True), (5, False)])
+async def test_several_lost_presses_in_a_row(entry, device, lost, readable):
+    client = entry.runtime_data.client
+    device.drop_right = lost
+    if readable:
+        assert len(parse_schedules(await client.read_menu("Timers"))["Filter"]) == 1
+    else:
+        with pytest.raises(AquaConnectError, match="no effect"):
+            await client.read_menu("Timers")
+    assert device.menu == 5  # the menus were left either way
 
 
 async def test_menus_are_left_alone_while_someone_uses_them(entry, device):
