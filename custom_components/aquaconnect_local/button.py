@@ -1,9 +1,7 @@
-"""A button to step through modes that share one key.
-
-Disabled by default: each press can move valves, and the order depends on the installation.
-"""
+"""Buttons to re-read the menus, and to step through modes that share one key."""
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -21,10 +19,26 @@ async def async_setup_entry(
     for key in coordinator.keys:
         if key.shared:
             groups.setdefault(key.code, []).append(key)
-    async_add_entities(NextMode(coordinator, keys) for keys in groups.values())
+    async_add_entities(
+        [Reread(coordinator), *(NextMode(coordinator, keys) for keys in groups.values())]
+    )
+
+
+class Reread(AquaConnectEntity, ButtonEntity):
+    """For after someone changes a schedule or setting at the panel."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: AquaConnectCoordinator) -> None:
+        super().__init__(coordinator, "Refresh Settings and Schedules")
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_reread_menus()
 
 
 class NextMode(AquaConnectEntity, ButtonEntity):
+    """Disabled by default: each press can move valves, and the order varies by installation."""
+
     _attr_entity_registry_enabled_default = False
 
     def __init__(self, coordinator: AquaConnectCoordinator, keys: list[Key]) -> None:

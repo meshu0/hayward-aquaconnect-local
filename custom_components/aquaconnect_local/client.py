@@ -20,6 +20,8 @@ _KEY_CELL = re.compile(
 )
 _STATUS = re.compile(r"<body[^>]*>(.*?)xxx(.*?)xxx\s*([3-6CDEFSTUVcdef]{12})\s*xxx", re.I | re.S)
 
+_SELECTED = re.compile(r'<span class="WBON">(.*?)</span>', re.I | re.S)
+
 
 class AquaConnectError(Exception):
     """The device could not be reached, or did not do what was asked."""
@@ -41,6 +43,11 @@ class Status:
     line2: str
     leds: tuple[str | None, ...]
     check_system: bool
+    marked: str = ""  # line 2 with the highlighted field in []; RIGHT may move only that
+
+    @property
+    def page(self) -> tuple[str, str, str]:
+        return self.line1, self.line2, self.marked
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,7 @@ def parse_status(page: str) -> Status:
         _text(line2),
         tuple(LED_STATES.get(n) for n in nibbles[:-1]),
         nibbles[-1] in "56",
+        _text(_SELECTED.sub(r"[\1]", line2)),
     )
 
 
@@ -178,10 +186,9 @@ class AquaConnectClient:
             for _ in range(12):
                 await asyncio.sleep(0.3)
                 status = await self._status()
-                page = (status.line1, status.line2)
-                if done(status) and page == last:
+                if done(status) and status.page == last:
                     return status
-                last = page
+                last = status.page
         raise AquaConnectError(f"{what}: display shows '{status.line1} {status.line2}'")
 
     async def _menu(self, title: str) -> Status:
@@ -199,9 +206,8 @@ class AquaConnectClient:
         raise AquaConnectError(f"{title} menu not found")
 
     async def _next_page(self, status: Status) -> Status:
-        before = (status.line1, status.line2)
         return await self._press_until(
-            RIGHT, lambda s: (s.line1, s.line2) != before, "RIGHT key had no effect"
+            RIGHT, lambda s: s.page != status.page, "RIGHT key had no effect"
         )
 
     async def _leave_menu(self) -> None:
@@ -214,25 +220,26 @@ class AquaConnectClient:
             return
         self._stranded = True
 
-    async def setpoints(self) -> list[Setpoint]:
-        """Read heater setpoints. Uses only MENU and RIGHT, which change nothing."""
+    async def read_menu(self, title: str) -> list[Status]:
+        """Read every page of a menu. Uses only MENU and RIGHT, which change nothing."""
         async with self._lock:
             status = await self._status()
             idle = status.line1 == "Default"  # its title lingers after a menu visit
-            if not (idle or self._stranded) and status.line2.lower().startswith(("menu", "+ to")):
+            busy = "[" in status.marked or status.line2.lower().startswith(("menu", "+ to"))
+            if busy and not (idle or self._stranded):
                 raise AquaConnectError("Someone is using the menus")
-            found: list[Setpoint] = []
+            pages: list[Status] = []
             try:
-                status = await self._menu("Settings")
-                for _ in range(16):
+                status = await self._menu(title)
+                for _ in range(60):
                     status = await self._next_page(status)
-                    if setpoint := parse_setpoint(status):
-                        found.append(setpoint)
-                    elif found or status.line2.startswith("Menu"):
-                        break
+                    # Past the clock, Settings holds only installer pages (wireless pairing...).
+                    if status.line2 == "Menu" or status.line1 == "Set Day and Time":
+                        return pages
+                    pages.append(status)
+                raise AquaConnectError(f"{title} menu did not end")
             finally:
                 await self._leave_menu()
-            return found
 
     async def set_setpoint(self, page: str, target: int) -> Setpoint:
         """Step a setpoint to target, checking the page and the value around every press."""

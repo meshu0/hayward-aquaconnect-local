@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 import re
@@ -17,6 +17,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from .client import (
     AquaConnectClient,
@@ -33,10 +34,12 @@ _LOGGER = logging.getLogger(__name__)
 # Each display page stays up about 5 s, and a full rotation takes about 50 s.
 SCAN_INTERVAL = timedelta(seconds=2)
 READING_TTL = 600  # e.g. pool temperature is not displayed while the pump is off
-SETPOINT_REFRESH = 6 * 3600  # reading them briefly takes over the display
-SETPOINT_CHECK = timedelta(minutes=15)  # how often to see if a refresh is due
+# Reading a menu takes over the controller's display for 10-30 s, so do it sparingly.
+MENU_REFRESH = {"Settings": 6 * 3600, "Timers": 6 * 3600, "Diagnostic": 3600}
+MENU_CHECK = timedelta(minutes=15)  # how often to see if a refresh is due
 MESSAGE_TTL = 150  # a few rotations
 
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _NUMBER = re.compile(r"(-?\d+(?:\.\d+)?)\s*(°F|°C|PPM|g/L|%)", re.I)
 
 type AquaConnectConfigEntry = ConfigEntry[AquaConnectCoordinator]
@@ -66,6 +69,92 @@ def parse_reading(line1: str, line2: str) -> tuple[str, Reading] | None:
     return name.title(), Reading(float(match[1]), unit)
 
 
+def parse_menu_reading(menu: str, status: Status, first: bool) -> tuple[str, Reading] | None:
+    """Turn a menu page into (name, reading), or None if it is not useful."""
+    name, text = status.line1, status.line2
+    if menu == "Diagnostic":
+        if first:  # why the cell is off, or its electrical readings while it runs
+            return "Chlorinator Status", Reading(f"{name} {text}".strip(), None)
+        if name == "Main Software":
+            return "Controller Software", Reading(text.removeprefix("Revision "), None)
+        if name == "Flow Switch":
+            return name, Reading(text, None)
+        if name not in ("Cell Temp Sensor", "Instant Salt"):
+            return None  # the air and water sensors are already on the main display
+        name = name.removesuffix(" Sensor")
+    elif name == "Super Chlorinate":
+        if match := re.fullmatch(r"(\d+) hours?", text, re.I):
+            return "Super Chlorinate Duration", Reading(float(match[1]), "h")
+        return name, Reading(text, None)
+    elif not re.fullmatch(r"(Pool |Spa )?Chlorinator", name, re.I):
+        return None
+    if not (match := _NUMBER.search(text)):
+        return None
+    unit = {"ppm": "ppm", "g/l": "g/L"}.get(match[2].lower(), match[2].upper())
+    return name, Reading(float(match[1]), unit)
+
+
+@dataclass(frozen=True)
+class Window:
+    """One programmed run time, in minutes after midnight on the controller's clock."""
+
+    days: str  # "all", or whatever the controller shows
+    start: int
+    stop: int
+    speed: str | None = None
+
+    def __str__(self) -> str:
+        text = f"{_clock_text(self.start)} – {_clock_text(self.stop)}"
+        text += f" at {self.speed}" if self.speed else ""
+        return text if self.days == "all" else f"{self.days}: {text}"
+
+
+def parse_clock(text: str) -> int | None:
+    if not (match := re.fullmatch(r"(\d{1,2}):(\d\d)\s*([AP])", text, re.I)):
+        return None
+    return int(match[1]) % 12 * 60 + int(match[2]) + (720 if match[3].upper() == "P" else 0)
+
+
+def _clock_text(minute: int) -> str:
+    return f"{minute // 60 % 12 or 12}:{minute % 60:02} {'PM' if minute >= 720 else 'AM'}"
+
+
+def parse_schedules(pages: list[Status]) -> dict[str, list[Window]]:
+    """Programmed run times per piece of equipment. An empty list means no schedule."""
+    schedules: dict[str, list[Window]] = {}
+    seen: set[str] = set()
+    fresh = False  # the last timer was in use, so a speed page belongs to it
+    for page in pages:
+        if page.line1 in seen or not (
+            match := re.fullmatch(r"(.+?)(?: T\d+)?-(\S+)", page.line1)
+        ):
+            continue  # each timer shows twice, with a different field highlighted
+        seen.add(page.line1)
+        windows = schedules.setdefault(match[1], [])
+        if match[2].startswith("Spd"):
+            if fresh:
+                windows[-1] = replace(windows[-1], speed=page.line2)
+            continue
+        start, _, stop = page.line2.partition(" to ")
+        begin, end = parse_clock(start), parse_clock(stop)
+        if fresh := begin is not None and end is not None and begin != end:
+            windows.append(Window(match[2], begin, end))
+    return schedules
+
+
+def next_change(windows: list[Window], minute: int) -> tuple[int, bool] | None:
+    """Minutes until the schedule next switches, and whether it switches on."""
+    # ponytail: only every-day timers were available to test; others show no next change.
+    if not windows or any(w.days != "all" for w in windows):
+        return None
+
+    def active(at: int) -> bool:
+        return any((at - w.start) % 1440 < (w.stop - w.start) % 1440 for w in windows)
+
+    now = active(minute)
+    return next(((m, not now) for m in range(1, 1441) if active(minute + m) != now), None)
+
+
 def parse_message(line1: str, line2: str) -> str | None:
     """Return fault text from a display page."""
     if line1.lower() == "check system":
@@ -93,7 +182,10 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self._readings: dict[str, tuple[float, Reading]] = {}
         self._messages: dict[str, float] = {}
         self.setpoints: dict[str, Setpoint] = {}
-        self._setpoints_read: float | None = None
+        self._menu_values: dict[str, Reading] = {}  # kept until the menu is read again
+        self._menu_read: dict[str, float] = {}
+        self.schedules: dict[str, list[Window]] = {}
+        self.clock_offset: int | None = None  # minutes the controller is ahead of us
 
     async def _async_update_data(self) -> Status:
         try:
@@ -109,17 +201,40 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
             self.setpoints[setpoint.page] = setpoint
         if found := parse_reading(status.line1, status.line2):
             self._readings[found[0]] = (now, found[1])
+        if status.line1 in _DAYS and (minute := parse_clock(status.line2)) is not None:
+            self._set_clock(_DAYS.index(status.line1) * 1440 + minute)
         if message := parse_message(status.line1, status.line2):
             self._messages[message] = now
         self._messages = {m: t for m, t in self._messages.items() if now - t < MESSAGE_TTL}
 
+    def _set_clock(self, shown: int) -> None:
+        now = dt_util.now()
+        ours = now.weekday() * 1440 + now.hour * 60 + now.minute + now.second / 60
+        week = 7 * 1440
+        offset = round((shown + 0.5 - ours + week / 2) % week - week / 2)
+        # The display has no seconds; ignore 1-minute jitter so that times stay put.
+        if self.clock_offset is None or abs(offset - self.clock_offset) > 1:
+            self.clock_offset = offset
+
+    def next_change(self, equipment: str) -> tuple[datetime, bool] | None:
+        """When the schedule next switches this, allowing for the controller's clock."""
+        if self.clock_offset is None:
+            return None
+        offset = timedelta(minutes=self.clock_offset)
+        theirs = dt_util.now().replace(second=0, microsecond=0) + offset
+        windows = self.schedules.get(equipment, [])
+        found = next_change(windows, theirs.hour * 60 + theirs.minute)
+        return found and (theirs + timedelta(minutes=found[0]) - offset, found[1])
+
     @property
     def reading_names(self) -> set[str]:
-        return set(self._readings)
+        return self._readings.keys() | self._menu_values.keys()
 
     def reading(self, name: str) -> Reading | None:
         seen, reading = self._readings.get(name, (0.0, None))
-        return reading if reading and time.monotonic() - seen < READING_TTL else None
+        if reading and time.monotonic() - seen < READING_TTL:
+            return reading
+        return self._menu_values.get(name)
 
     @property
     def messages(self) -> list[str]:
@@ -133,25 +248,38 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self._remember(status)
         self.async_set_updated_data(status)
 
-    async def async_refresh_setpoints(self, _now: datetime | None = None) -> None:
-        """Read the setpoints if that is due. A failure is retried at the next check."""
-        read = self._setpoints_read
-        if read is not None and time.monotonic() - read < SETPOINT_REFRESH:
-            return
-        try:
-            found = await self.client.setpoints()
-        except AquaConnectError as err:
-            _LOGGER.debug("Setpoints not read: %s", err)
-            return
-        self._setpoints_read = time.monotonic()
-        self.setpoints.update({s.page: s for s in found})
-        self.async_update_listeners()
+    async def async_refresh_menus(self, _now: datetime | None = None) -> None:
+        """Read the menus that are due. A failure is retried at the next check."""
+        for menu, interval in MENU_REFRESH.items():
+            read = self._menu_read.get(menu)
+            if read is not None and time.monotonic() - read < interval:
+                continue
+            try:
+                pages = await self.client.read_menu(menu)
+            except AquaConnectError as err:
+                _LOGGER.debug("%s menu not read: %s", menu, err)
+                continue
+            self._menu_read[menu] = time.monotonic()
+            for i, page in enumerate(pages):
+                if menu == "Settings" and (setpoint := parse_setpoint(page)):
+                    self.setpoints[setpoint.page] = setpoint
+                if found := parse_menu_reading(menu, page, i == 0):
+                    self._menu_values[found[0]] = found[1]
+            if menu == "Timers":
+                self.schedules = parse_schedules(pages)
+            self.async_update_listeners()
+
+    async def async_reread_menus(self) -> None:
+        self._menu_read.clear()
+        await self.async_refresh_menus()
+        if missed := MENU_REFRESH.keys() - self._menu_read.keys():
+            raise HomeAssistantError(f"Could not read: {', '.join(sorted(missed))}")
 
     async def async_set_setpoint(self, page: str, target: int) -> None:
         try:
             self.setpoints[page] = await self.client.set_setpoint(page, target)
         except AquaConnectError as err:
-            self._setpoints_read = None  # value uncertain: read it again at the next check
+            self._menu_read.pop("Settings", None)  # value uncertain: read it again at the next check
             raise HomeAssistantError(str(err)) from err
         self.async_update_listeners()
 

@@ -23,6 +23,11 @@ Equipment is read from the box, so there is nothing to map.
   switches. A "Next Mode" button exists but is disabled by default, because it can move valves.
 - **Readings** from the display: temperatures, salt, chlorinator, filter speed, heater status.
   Each appears the first time the controller shows it, usually within a minute.
+- **Mode**: Pool, Spa or Spillover, as one sensor.
+- **Schedules**: the programmed run times, for example "10:15 AM – 10:00 PM at 80%", and
+  **Next Change**, the time it next switches (the `action` attribute says on or off).
+- **Menu readings**: chlorinator status and spa percentage, super chlorinate, flow switch, cell
+  temperature, instant salt, software version.
 - **Check System** and **System Messages**, for example "Low Salt".
 
 ## Good to know
@@ -32,9 +37,13 @@ Equipment is read from the box, so there is nothing to map.
 - A blinking indicator counts as on. The `indicator` attribute shows `on`, `off` or `blink`.
 - A reading becomes unknown after 10 minutes off the display (pool temperature with the pump off).
 - The heater switch enables or disables the heater; it does not mean the heater is firing.
-- Target temperatures live in the Settings menu. They are read at startup and every 6 hours, and
-  changing one takes a few seconds per visit; the controller's display shows the menu meanwhile.
-- Not included: chlorinator percentage and schedules.
+- Settings and schedules are read at startup and every 6 hours, diagnostics every hour. The
+  controller's display shows the menu meanwhile (10-30 seconds each), and commands wait their turn.
+  Press **Refresh Settings and Schedules** after changing something at the panel.
+- The flow switch and cell temperature are therefore up to an hour old.
+- Next Change follows the controller's own clock, and is only known for every-day timers. It is what
+  the schedule will do; it does not know about manual changes at the panel.
+- Schedules and chlorinator percentages can be read, not changed.
 - The box has no password. Never expose it to the internet.
 - After changing equipment names or configuration on the controller, reload the integration.
 

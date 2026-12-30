@@ -8,8 +8,10 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
 from custom_components.aquaconnect_local import client as client_mod
-from custom_components.aquaconnect_local.client import AquaConnectClient, AquaConnectError, parse_status
-from custom_components.aquaconnect_local.coordinator import DOMAIN, parse_message, parse_reading
+from custom_components.aquaconnect_local.client import AquaConnectClient, AquaConnectError, parse_setpoint, parse_status
+from custom_components.aquaconnect_local.coordinator import (
+    DOMAIN, Window, next_change, parse_message, parse_reading, parse_schedules,
+)
 
 INDEX = (Path(__file__).parent / "index.html").read_text(encoding="latin-1")
 
@@ -33,15 +35,40 @@ class Device:
 
     MENUS = ("Default", "Settings", "Timers", "Diagnostic", "Configuration")
 
+    # Copied from the real controller. [] marks the highlighted field.
+    PAGES = {
+        1: [
+            ("VSP Speed Settings", "[+ to enter]"), ("Super Chlorinate", "[Off]"),
+            ("Spa Chlorinator", "[5%]"), ("Pool Chlorinator", "[75%]"),
+            ("Set Day and Time", "[Wednesday] 11:22A"), ("Teach Wireless:", "[+ to start]"),
+        ],
+        2: [
+            ("Filter T1-all", "[10:15A] to 10:00P"), ("Filter T1-all", "10:15A to [10:00P]"),
+            ("Filter T1-Spd1", "80%"),
+            ("Filter T2-all", "[---] Off ---"), ("Filter T2-all", "--- Off [---]"),
+            ("Filter T2-Spd2", "50%"),
+            ("Spa-all", "[---] Off ---"), ("Spa-all", "--- Off [---]"),
+            ("Super Chlorinate", "[21] hours"),
+        ],
+        3: [
+            ("Chlorinator Off", "Percentage met"), ("Instant Salt", "0000 PPM[(+=save)]"),
+            ("Flow Switch", "Flow"), ("Cell Temp Sensor", "79&#176F"),
+            ("Water Sensor", "75&#176F"), ("Main Software", "Revision 4.47"),
+        ],
+    }
+
+    def pages(self):
+        heat = [(n, "[Off]" if v == 64 else f"[{v}&#176F]") for n, v in self.heat.items()]
+        return (heat if self.menu == 1 else []) + self.PAGES.get(self.menu, [])
+
     def display(self):
         if self.menu == 0:
             return self.lcd
-        if self.menu != 1 or self.item == 0:
+        if self.item == 0:
             return self.MENUS[self.menu % 5], "Menu"
-        name = (*self.heat, "VSP Speed Settings")[self.item - 1]
-        value = self.heat.get(name, "+ to enter")
-        value = {64: "Off"}.get(value, f"{value}&#176F" if name in self.heat else value)
-        return name, f'<span class="WBON">{value}</span>'
+        name, value = self.pages()[self.item - 1]
+        assert name != "Teach Wireless:", "went past the clock into installer pages"
+        return name, value.replace("[", '<span class="WBON">').replace("]", "</span>")
 
     def navigate(self, code):
         if self.drop_menu and code == "02" and self.item:
@@ -54,10 +81,10 @@ class Device:
             # 5 is the "Default Menu" title page, before the normal rotation resumes
             self.menu, self.item = self.menu % 5 + 1, 0
         elif code == "01":
-            self.item = (self.item + 1) % 4
+            self.item = (self.item + 1) % (len(self.pages()) + 1)
         else:
-            name = (None, *self.heat, None)[self.item]
-            assert self.menu == 1 and name, "adjusted something that is not a heater"
+            name = self.pages()[self.item - 1][0] if self.item else None
+            assert self.menu == 1 and name in self.heat, "adjusted something that is not a heater"
             self.heat[name] = min(104, max(64, self.heat[name] + (1 if code == "06" else -1)))
             if self.hijack:
                 self.item += 1
@@ -108,6 +135,10 @@ async def entry(hass, device):
     assert device.menu == 5  # setpoints were read, then the menus were left
     device.menu = 0  # the real controller resumes its rotation after a few seconds
     return done["result"]
+
+
+async def setpoints(client):
+    return [s.value for p in await client.read_menu("Settings") if (s := parse_setpoint(p))]
 
 
 async def call(hass, service, entity="switch.aquaconnect_lights"):
@@ -189,7 +220,7 @@ async def test_thermostats(hass, entry, device):
 async def test_lost_menu_press_is_repeated(entry, device, lost):
     client = entry.runtime_data.client
     device.menu, device.drop = 5, lost  # also starts on the lingering Default title
-    assert [s.value for s in await client.setpoints()] == [104, 86]
+    assert await setpoints(client) == [104, 86]
     device.drop = lost
     assert (await client.set_setpoint("Pool Heater1", 83)).value == 83
     assert device.heat == {"Spa Heater1": 104, "Pool Heater1": 83} and device.drop is None
@@ -199,9 +230,9 @@ async def test_lost_menu_press_is_repeated(entry, device, lost):
 async def test_menu_is_left_even_if_exit_presses_are_lost(entry, device, lost):
     client = entry.runtime_data.client
     device.drop_menu = lost
-    await client.setpoints()
+    await client.read_menu("Settings")
     assert device.menu == (5 if lost == 2 else 1)  # 6 lost: stranded in Settings
-    assert [s.value for s in await client.setpoints()] == [104, 86]  # not mistaken for a person
+    assert await setpoints(client) == [104, 86]  # not mistaken for a person
     assert device.menu == 5
 
 
@@ -245,6 +276,64 @@ async def test_reconfigure(hass, entry):
     result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"host": "10.0.0.6"})
     await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful" and entry.data["host"] == "10.0.0.6"
+
+
+async def test_menus_schedule_and_mode(hass, entry, device, freezer):
+    def state(name):
+        return hass.states.get(f"sensor.aquaconnect_{name}")
+
+    assert state("mode").state == "Pool"
+    assert state("filter_schedule").state == "10:15 AM – 10:00 PM at 80%"
+    assert state("spa_schedule").state == "Off"
+    assert state("spa_next_change") is None
+    assert state("chlorinator_status").state == "Chlorinator Off Percentage met"
+    assert state("flow_switch").state == "Flow"
+    assert state("super_chlorinate").state == "Off"
+    assert float(state("super_chlorinate_duration").state) == 21
+    assert float(state("spa_chlorinator").state) == 5
+    assert float(state("instant_salt").state) == 0
+    assert state("cell_temp") and state("controller_software").state == "4.47"
+    assert state("filter_next_change").state == "unknown"  # clock not seen yet
+    assert device.presses == []
+
+    # The controller runs an hour ahead of us, so its 10:00 PM is our 9:00 PM.
+    await hass.config.async_set_time_zone("America/Chicago")
+    freezer.move_to("2026-12-30T17:18:40+00:00")  # Wednesday 11:18:40 AM in Chicago
+    await hass.async_block_till_done(wait_background_tasks=True)
+    device.menu = 0  # a due menu read may have run; the rotation then resumes
+    device.lcd = ("Wednesday", "12:18P")
+    await entry.runtime_data.async_refresh()
+    change = state("filter_next_change")
+    assert (change.state, change.attributes["action"]) == ("2026-12-31T03:00:00+00:00", "off")
+    assert state("clock_offset").state == "60"
+    device.lcd = ("Wednesday", "12:19P")  # one-minute jitter is ignored
+    await entry.runtime_data.async_refresh()
+    assert state("filter_next_change").state == change.state
+    freezer.move_to("2026-12-31T03:00:05+00:00")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    device.menu = 0  # a due menu read may have run; the rotation then resumes
+    device.lcd = ("Salt Level", "2700 PPM")
+    await entry.runtime_data.async_refresh()
+    change = state("filter_next_change")
+    assert (change.state, change.attributes["action"]) == ("2026-12-31T15:15:00+00:00", "on")
+
+
+async def test_menus_are_left_alone_while_someone_uses_them(entry, device):
+    device.menu, device.item = 2, 2  # editing a filter time at the panel
+    with pytest.raises(AquaConnectError, match="Someone"):
+        await entry.runtime_data.client.read_menu("Settings")
+    assert (device.menu, device.item) == (2, 2)
+
+
+def test_next_change():
+    night = Window("all", 22 * 60, 6 * 60)
+    assert next_change([night], 23 * 60) == (7 * 60, False)
+    assert next_change([night], 12 * 60) == (10 * 60, True)
+    joined = [night, Window("all", 6 * 60, 8 * 60)]  # back to back: no change at 6:00
+    assert next_change(joined, 23 * 60) == (9 * 60, False)
+    assert next_change([Window("M-F", 0, 60)], 0) is None and next_change([], 0) is None
+    pages = [parse_status(page("Aux1-M-F", "12:00A to 12:30P", "TEST4C333333"))]
+    assert parse_schedules(pages) == {"Aux1": [Window("M-F", 0, 750)]}
 
 
 def test_parsing():
