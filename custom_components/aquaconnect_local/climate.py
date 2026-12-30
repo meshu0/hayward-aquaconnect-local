@@ -6,6 +6,7 @@ from homeassistant.components.climate import (
     ATTR_HVAC_MODE,
     ClimateEntity,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
@@ -78,10 +79,17 @@ class Thermostat(AquaConnectEntity, ClimateEntity):
             return HVACMode.OFF
         if self._key is None:
             return HVACMode.HEAT
-        led = self.coordinator.data.leds[self._key.index]
-        if led is None:
+        if (enabled := self.coordinator.is_on(self._key)) is None:
             return None
-        return HVACMode.OFF if led == "off" else HVACMode.HEAT
+        return HVACMode.HEAT if enabled else HVACMode.OFF
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        if (mode := self.hvac_mode) in (None, HVACMode.OFF):
+            return HVACAction.OFF if mode else None
+        if self._key and self.coordinator.is_heating(self._key, self._setpoint.body):
+            return HVACAction.HEATING
+        return HVACAction.IDLE
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if self._key is None:

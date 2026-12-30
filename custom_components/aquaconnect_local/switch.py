@@ -26,8 +26,7 @@ class EquipmentSwitch(AquaConnectEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        led = self.coordinator.data.leds[self._key.index]
-        return None if led is None else led != "off"
+        return self.coordinator.is_on(self._key)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

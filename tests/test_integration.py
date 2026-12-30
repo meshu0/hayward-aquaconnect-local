@@ -33,6 +33,7 @@ class Device:
         self.drop_menu = 0  # ignore this many MENU presses made outside the title pages
         self.hijack = False  # someone presses RIGHT at the panel while we adjust
         self.drop_equipment = 0  # ignore this many equipment presses
+        self.heater_auto, self.resting = True, False
         self.spa = False
         self.drop_presses = ()  # which presses to ignore, counted from 1
         self.blind_after = {}  # press number: how many readings then fail
@@ -116,6 +117,9 @@ class Device:
             if self.drop_equipment:
                 self.drop_equipment -= 1
                 return ""
+            if body == "KeyId=13&":
+                self.heater_auto = not self.heater_auto
+                self.lcd = ("Heater1", "Auto Control" if self.heater_auto else "Manual Off")
             if body == "KeyId=07&":  # this controller alternates Pool and Spa, never Spillover
                 self.spa = not self.spa
             if body == "KeyId=09&" and not self.stuck:
@@ -126,7 +130,7 @@ class Device:
         if self.blind:
             self.blind -= 1
             raise AquaConnectError("no reading")
-        return page(*self.display(), f"{'E' if self.spa else 'T'}{'E' if self.pump else 'D'}{self.lights}T4C33333{self.check}")
+        return page(*self.display(), f"{'E' if self.spa else 'T'}{'E' if self.pump else 'D'}{self.lights}{'T' if self.heater_auto and not self.resting else 'D'}4C33333{self.check}")
 
 
 @pytest.fixture
@@ -299,6 +303,46 @@ async def test_restart_spa_timer_always_ends_in_spa(
     else:
         await press()
     assert device.spa and len(device.presses) == presses
+
+
+async def test_heater_resting_at_temperature_is_still_on(hass, entry, device):
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    heater, seen = "switch.aquaconnect_heater1", lambda: device.presses.count("KeyId=13&")
+
+    async def show(*lcd):
+        device.lcd = lcd
+        await entry.runtime_data.async_refresh()
+        pool = hass.states.get("climate.aquaconnect_pool_heater1")
+        spa = hass.states.get("climate.aquaconnect_spa_heater1")
+        return (hass.states.get(heater).state, pool.state, pool.attributes["hvac_action"],
+                spa.attributes["hvac_action"])
+
+    assert await show("Air Temp 58&#176F", "") == ("on", "heat", "heating", "idle")
+    device.resting = True  # the light goes out at the set temperature
+    assert await show("Air Temp 58&#176F", "") == ("on", "heat", "idle", "idle")
+    await call(hass, "turn_on", heater)
+    assert seen() == 0  # already enabled: nothing to press
+
+    await call(hass, "turn_off", heater)  # must really disable it, although the light is out
+    assert seen() == 1 and not device.heater_auto
+    assert await show("Air Temp 58&#176F", "") == ("off", "off", "off", "off")
+    await call(hass, "turn_off", heater)
+    assert seen() == 1
+    device.drop_equipment = 1
+    await call(hass, "turn_on", heater)
+    assert seen() == 3 and device.heater_auto
+    assert await show("Air Temp 58&#176F", "") == ("on", "heat", "idle", "idle")
+
+
+@pytest.mark.parametrize("believed", [True, False, None])
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("want", [True, False])
+async def test_heater_ends_as_asked_even_if_our_belief_is_wrong(entry, device, believed, auto, want):
+    device.resting, device.heater_auto, device.lcd = True, auto, ("Salt Level", "3000 PPM")
+    key = next(k for k in entry.runtime_data.keys if k.is_heater)
+    status = await entry.runtime_data.client.set_heater(key, want, believed)
+    if believed is not want:  # otherwise nothing is pressed, and the next page corrects us
+        assert device.heater_auto is want and status.line1 == "Heater1"
 
 
 async def test_check_system_ignores_short_flashes(hass, entry, device, freezer):

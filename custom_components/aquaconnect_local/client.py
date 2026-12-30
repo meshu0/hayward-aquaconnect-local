@@ -42,6 +42,10 @@ class Key:
     name: str
     shared: bool  # several indicators cycle through one button (Pool/Spa/Spillover)
 
+    @property
+    def is_heater(self) -> bool:
+        return not self.shared and re.fullmatch(r"heater\s?\d?", self.name, re.I) is not None
+
 
 @dataclass(frozen=True)
 class Status:
@@ -65,6 +69,19 @@ class Setpoint:
     heater: str  # name of the heater's own button
     value: int | None  # None = Off
     unit: str | None
+
+
+def heater_enabled(status: Status, key: Key) -> bool | None:
+    """Whether a heater may run. None if this page does not tell.
+
+    A heater's light only means "calling for heat": it goes out at the set temperature. The
+    display tells the difference: "Heater1 / Manual Off", or "Heater1 / Auto Control".
+    """
+    if status.leds[key.index] in ("on", "blink"):
+        return True
+    if status.line1.lower() == key.name.lower() and status.line2:
+        return status.line2.lower() != "manual off"
+    return None
 
 
 def parse_setpoint(status: Status) -> Setpoint | None:
@@ -203,6 +220,25 @@ class AquaConnectClient:
                 if confirmed := await self._press_and_check(key.code, done):
                     return confirmed
             raise AquaConnectError(f"{key.name}: pressed twice, but the controller did not react")
+
+    async def set_heater(self, key: Key, on: bool, believed: bool | None) -> Status:
+        """Enable or disable a heater. believed is what the display last said, if anything."""
+
+        def done(status: Status) -> bool:
+            return heater_enabled(status, key) is on
+
+        async with self._command():
+            status = await self._status()
+            now = heater_enabled(status, key)
+            if (believed if now is None else now) is on:
+                return status
+            # Each press shows the new state at once, so a wrong belief corrects itself.
+            for _ in range(4):
+                if confirmed := await self._press_and_check(key.code, done):
+                    return confirmed
+            raise AquaConnectError(
+                f"{key.name}: the controller did not confirm; check the heater at the panel"
+            )
 
     async def set_mode(self, keys: list[Key], target: Key) -> Status:
         """Step the button shared by keys until target is lit."""

@@ -48,7 +48,9 @@ Equipment is read from the box, so there is nothing to map.
   pump runs in that mode, starting 2 minutes after a change. The `last_reading` and `last_measured`
   attributes keep the previous good value.
 - Other readings become unknown after 10 minutes off the display.
-- The heater switch enables or disables the heater; it does not mean the heater is firing.
+- The heater switch means enabled ("Auto Control") or not ("Manual Off"). An enabled heater rests at the
+  set temperature; the thermostat then shows idle instead of heating. After a restart the switch can be
+  unknown for a minute or two, until the controller's display shows the heater.
 - Settings and schedules are read at startup and every 6 hours, diagnostics every hour. The
   controller's display shows the menu meanwhile (10-30 seconds each). A command interrupts this, and takes a few seconds longer.
   Press **Refresh Settings and Schedules** after changing something at the panel.

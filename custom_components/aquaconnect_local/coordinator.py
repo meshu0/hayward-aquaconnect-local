@@ -29,6 +29,7 @@ from .client import (
     MenuInterrupted,
     Setpoint,
     Status,
+    heater_enabled,
     parse_setpoint,
 )
 
@@ -207,6 +208,7 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self._readings: dict[str, tuple[float, Reading]] = {}
         self._messages: dict[str, float] = {}
         self._check_since: float | None = None
+        self.heaters: dict[str, bool] = {}  # enabled or not, as last shown
         self._circulating: set[str] = set()  # the pump and the modes that are lit
         self._circulating_since = 0.0
         self.last_water: dict[str, tuple[float | str, datetime]] = {}  # last good readings
@@ -233,6 +235,9 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
             self._check_since = None
         elif self._check_since is None:
             self._check_since = now
+        for key in self.keys:
+            if key.is_heater and (enabled := heater_enabled(status, key)) is not None:
+                self.heaters[key.name] = enabled
         if setpoint := parse_setpoint(status):  # also catches changes made by hand
             self.setpoints[setpoint.page] = setpoint
         lit = {
@@ -287,6 +292,16 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
             return reading
         return self._menu_values.get(name)
 
+    def is_on(self, key: Key) -> bool | None:
+        if key.is_heater:
+            return self.heaters.get(key.name)
+        led = self.data.leds[key.index]
+        return None if led is None else led != "off"
+
+    def is_heating(self, key: Key, body: str) -> bool:
+        """The heater is being called for, and the pump is circulating this body."""
+        return self.data.leds[key.index] in ("on", "blink") and body in self._circulating
+
     @property
     def check_system(self) -> bool:
         since = self._check_since
@@ -297,7 +312,11 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         return sorted(self._messages)
 
     async def async_set_state(self, key: Key, on: bool) -> None:
-        await self._command(self.client.set_state(key, on))
+        if key.is_heater:
+            action = self.client.set_heater(key, on, self.heaters.get(key.name))
+        else:
+            action = self.client.set_state(key, on)
+        await self._command(action)
 
     async def async_set_mode(self, keys: list[Key], target: Key) -> None:
         await self._command(self.client.set_mode(keys, target))
