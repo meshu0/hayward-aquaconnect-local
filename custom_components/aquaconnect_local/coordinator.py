@@ -41,6 +41,7 @@ READING_TTL = 600  # e.g. pool temperature is not displayed while the pump is of
 # Reading a menu takes over the controller's display for 10-30 s, so do it sparingly.
 MENU_REFRESH = {"Settings": 6 * 3600, "Timers": 6 * 3600, "Diagnostic": 3600}
 MENU_CHECK = timedelta(minutes=1)  # how often to see if a refresh is due
+MENU_QUIET = 300  # after a command, leave the menus alone: more commands often follow
 MENU_RETRY = (50, 900)  # seconds to wait after the first failure, and after any more in a row
 MESSAGE_TTL = 150  # a few rotations
 CHECK_SYSTEM_DELAY = 10  # the light flashes for 2 s now and then without any message
@@ -213,6 +214,7 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self._menu_values: dict[str, Reading] = {}  # kept until the menu is read again
         self._menu_due: dict[str, float] = {}
         self._menu_failures: dict[str, int] = {}
+        self._menu_quiet_until = 0.0
         self._menu_lock = asyncio.Lock()  # a refresh can outlast the time between checks
         self.schedules: dict[str, list[Window]] = {}
         self.clock_offset: int | None = None  # minutes the controller is ahead of us
@@ -304,6 +306,7 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         await self._command(self.client.restart_spa(keys, spa))
 
     async def _command(self, action: Coroutine[Any, Any, Status]) -> None:
+        self._menu_quiet_until = time.monotonic() + MENU_QUIET
         try:
             status = await action
         except AquaConnectError as err:
@@ -312,9 +315,11 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self.async_set_updated_data(status)
 
     async def async_refresh_menus(self, _now: datetime | None = None) -> None:
-        """Read the menus that are due. Stops if a command interrupts; the next check resumes."""
+        """Read the menus that are due. Stops if a command interrupts, and resumes later."""
         async with self._menu_lock:
             for menu, interval in MENU_REFRESH.items():
+                if time.monotonic() < self._menu_quiet_until:
+                    return
                 if time.monotonic() < self._menu_due.get(menu, 0):
                     continue
                 try:
@@ -344,13 +349,15 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
 
     async def async_reread_menus(self) -> None:
         self._menu_due.clear()
+        self._menu_quiet_until = 0.0
         await self.async_refresh_menus()
         if self._menu_failures:
             raise HomeAssistantError(f"Could not read: {', '.join(sorted(self._menu_failures))}")
         if self._menu_due.keys() != MENU_REFRESH.keys():
-            raise HomeAssistantError("Interrupted by another command; the rest is read in a minute")
+            raise HomeAssistantError("Interrupted by another command; the rest is read in 5 minutes")
 
     async def async_set_setpoint(self, page: str, target: int) -> None:
+        self._menu_quiet_until = time.monotonic() + MENU_QUIET
         try:
             self.setpoints[page] = await self.client.set_setpoint(page, target)
         except AquaConnectError as err:

@@ -475,7 +475,7 @@ async def test_several_lost_presses_in_a_row(entry, device, lost, readable):
     assert device.menu == 5  # the menus were left either way
 
 
-async def test_command_interrupts_menu_reading(hass, entry, device):
+async def test_command_interrupts_menu_reading(hass, entry, device, freezer):
     coordinator, items = entry.runtime_data, []
     refresh = hass.async_create_task(coordinator.async_reread_menus())
     while not (device.menu == 2 and device.item == 4):  # well into the Timers menu
@@ -489,7 +489,10 @@ async def test_command_interrupts_menu_reading(hass, entry, device):
     assert max(i for m, i in items if m == 2) <= 6 and device.menu == 5  # stopped early, and left
     with pytest.raises(HomeAssistantError, match="Interrupted"):
         await refresh
-    await coordinator.async_refresh_menus()  # the next check reads the rest
+    await coordinator.async_refresh_menus()  # too soon: more commands may follow
+    assert "Timers" not in coordinator._menu_due
+    freezer.tick(coordinator_mod.MENU_QUIET + 1)
+    await coordinator.async_refresh_menus()
     assert coordinator._menu_due.keys() == coordinator_mod.MENU_REFRESH.keys()
 
 
