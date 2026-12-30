@@ -1,4 +1,4 @@
-"""Choose between the modes that share one button (Pool/Spa/Spillover)."""
+"""Choose between the modes that share one button (Pool/Spa)."""
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.core import HomeAssistant
@@ -27,12 +27,14 @@ class ModeSelect(AquaConnectEntity, SelectEntity):
     def __init__(self, coordinator: AquaConnectCoordinator, keys: list[Key]) -> None:
         super().__init__(coordinator, f"Set Mode ({'/'.join(k.name for k in keys)})")
         self._keys = {k.name: k for k in keys}
-        self._attr_options = list(self._keys)
+        # ponytail: the only controller tested lists Spillover but never reaches it, so it is not
+        # offered. If another one does reach it, make this a setting.
+        self._attr_options = [name for name in self._keys if name != "Spillover"]
 
     @property
     def current_option(self) -> str | None:
         leds = self.coordinator.data.leds
-        return next((n for n, k in self._keys.items() if leds[k.index] in ("on", "blink")), None)
+        return next((n for n in self._attr_options if leds[self._keys[n].index] in ("on", "blink")), None)
 
     async def async_select_option(self, option: str) -> None:
         await self.coordinator.async_set_mode(list(self._keys.values()), self._keys[option])

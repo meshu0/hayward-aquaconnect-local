@@ -149,14 +149,16 @@ class AquaConnectClient:
         async with self._lock:
             await self._press(key.code)
 
-    async def _press_and_check(self, code: str, done, tries: int = 16) -> Status | None:
+    async def _press_and_check(
+        self, code: str, done, tries: int = 16, delay: float = 0.5
+    ) -> Status | None:
         """Press once and wait for done(). None if the controller never showed it."""
         try:
             await self._press(code)
         except AquaConnectError:
             pass  # the press may still have landed; the LEDs decide
         for _ in range(tries):
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(delay)
             status = await self._status()
             if done(status):
                 return status
@@ -207,6 +209,43 @@ class AquaConnectClient:
                 if lit(status) == start:
                     break  # full circle
             raise AquaConnectError(f"The controller does not offer {target.name} from this button")
+
+    async def restart_spa(self, keys: list[Key], spa: Key) -> Status:
+        """Restart the spa countdown by leaving spa mode for about a second.
+
+        The controller stops the pump for 35 s at the first press, and the valves are slow, so no
+        water moves. Staying in the other mode would drain the spa: once out, keep trying to return.
+        """
+
+        def lit(status: Status) -> set[str]:
+            return {k.name for k in keys if status.leds[k.index] in ("on", "blink")}
+
+        def in_spa(status: Status) -> bool:
+            return lit(status) == {spa.name}
+
+        async with self._lock:
+            if not in_spa(await self._status()):
+                raise AquaConnectError("Not in spa mode, button not pressed")
+            try:
+                left = await self._press_and_check(
+                    spa.code, lambda s: lit(s) and not in_spa(s), tries=32, delay=0.25
+                )
+            except AquaConnectError:
+                left = None  # no reading: we may or may not have left
+            for _ in range(20):
+                try:
+                    # Always look before pressing: in spa mode, a press would leave it.
+                    status = await self._status()
+                    if not in_spa(status):
+                        status = await self._press_and_check(spa.code, in_spa, tries=12, delay=0.25)
+                except AquaConnectError:
+                    await asyncio.sleep(1)
+                    continue
+                if status and left:
+                    return status
+                if status:
+                    raise AquaConnectError("Still in spa mode, but the timer may not have restarted")
+            raise AquaConnectError("COULD NOT RETURN TO SPA MODE: press POOL/SPA at the panel")
 
     # --- Settings menu. The caller holds the lock for the whole visit. ---
 

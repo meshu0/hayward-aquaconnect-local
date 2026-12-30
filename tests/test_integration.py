@@ -33,6 +33,9 @@ class Device:
         self.hijack = False  # someone presses RIGHT at the panel while we adjust
         self.drop_equipment = 0  # ignore this many equipment presses
         self.spa = False
+        self.drop_presses = ()  # which presses to ignore, counted from 1
+        self.blind_after = {}  # press number: how many readings then fail
+        self.blind = 0
         self.pump = True
         self.check = "5"
         self.stuck = self.down = self.press_times_out = False
@@ -103,6 +106,9 @@ class Device:
                 self.navigate(body[6:8])
                 return ""
             self.presses.append(body)
+            self.blind = self.blind_after.get(len(self.presses), 0)
+            if len(self.presses) in self.drop_presses:
+                return ""
             if self.drop_equipment:
                 self.drop_equipment -= 1
                 return ""
@@ -113,6 +119,9 @@ class Device:
             if self.press_times_out:
                 raise AquaConnectError("timeout")
             return ""
+        if self.blind:
+            self.blind -= 1
+            raise AquaConnectError("no reading")
         return page(*self.display(), f"{'E' if self.spa else 'T'}{'E' if self.pump else 'D'}{self.lights}T4C33333{self.check}")
 
 
@@ -216,8 +225,10 @@ async def test_mode_select(hass, entry, device):
     assert hass.states.get(entity).state == "Spa" and len(device.presses) == 2
     await select("Spa")
     assert len(device.presses) == 2
-    with pytest.raises(HomeAssistantError, match="does not offer"):
-        await select("Spillover")
+    assert hass.states.get(entity).attributes["options"] == ["Pool", "Spa"]
+    keys = {k.name: k for k in entry.runtime_data.keys if k.shared}
+    with pytest.raises(AquaConnectError, match="does not offer"):
+        await entry.runtime_data.client.set_mode(list(keys.values()), keys["Spillover"])
     assert device.spa and len(device.presses) == 4  # came back to where it started
 
 
@@ -249,6 +260,41 @@ async def test_water_temperature_needs_flow_and_time(hass, entry, device, freeze
     assert hass.states.get("sensor.aquaconnect_spa_temp") is None
     assert (await after(121)).state == "unknown"
     assert float(hass.states.get("sensor.aquaconnect_spa_temp").state) == 61
+
+
+@pytest.mark.parametrize(
+    ("dropped", "blind", "presses", "error"),
+    [
+        ((), {}, 2, None),
+        ((2, 3, 4), {}, 5, None),  # the way back is missed three times
+        ((), {2: 6}, 2, None),  # readings fail after the way back
+        ((), {1: 6}, 2, "may not"),  # readings fail after leaving: still returns
+        ((1,), {}, 1, "may not"),  # never left
+    ],
+)
+async def test_restart_spa_timer_always_ends_in_spa(
+    hass, entry, device, dropped, blind, presses, error
+):
+    button = "button.aquaconnect_restart_spa_timer"
+
+    async def press():
+        await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
+
+    assert hass.states.get(button).state == "unavailable"  # in pool mode
+    keys = [k for k in entry.runtime_data.keys if k.shared]
+    with pytest.raises(AquaConnectError, match="Not in spa mode"):
+        await entry.runtime_data.client.restart_spa(keys, keys[1])
+    assert device.presses == []
+
+    device.spa, device.drop_presses, device.blind_after = True, dropped, blind
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(button).state != "unavailable"
+    if error:
+        with pytest.raises(HomeAssistantError, match=error):
+            await press()
+    else:
+        await press()
+    assert device.spa and len(device.presses) == presses
 
 
 async def test_check_system_ignores_short_flashes(hass, entry, device, freezer):
@@ -389,6 +435,28 @@ async def test_menus_schedule_and_mode(hass, entry, device, freezer):
     await entry.runtime_data.async_refresh()
     change = state("filter_next_change")
     assert (change.state, change.attributes["action"]) == ("2026-12-31T15:15:00+00:00", "on")
+
+
+async def test_failed_menu_read_is_retried_soon_then_rarely(entry, freezer, monkeypatch):
+    coordinator, reads = entry.runtime_data, []
+
+    async def fail(menu):
+        reads.append(menu)
+        raise AquaConnectError("dropped")
+
+    async def reads_after(seconds):
+        reads.clear()
+        freezer.tick(seconds)
+        await coordinator.async_refresh_menus()
+        return reads.count("Timers")
+
+    monkeypatch.setattr(coordinator.client, "read_menu", fail)
+    with pytest.raises(HomeAssistantError, match="Diagnostic, Settings, Timers"):
+        await coordinator.async_reread_menus()
+    assert await reads_after(30) == 0
+    assert await reads_after(30) == 1
+    assert await reads_after(60) == 0
+    assert await reads_after(900) == 1
 
 
 async def test_menus_are_left_alone_while_someone_uses_them(entry, device):

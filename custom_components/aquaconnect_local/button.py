@@ -22,6 +22,12 @@ async def async_setup_entry(
     async_add_entities(
         [Reread(coordinator), *(NextMode(coordinator, keys) for keys in groups.values())]
     )
+    async_add_entities(
+        RestartSpaTimer(coordinator, keys, key)
+        for keys in groups.values()
+        for key in keys
+        if key.name == "Spa"
+    )
 
 
 class Reread(AquaConnectEntity, ButtonEntity):
@@ -34,6 +40,22 @@ class Reread(AquaConnectEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_reread_menus()
+
+
+class RestartSpaTimer(AquaConnectEntity, ButtonEntity):
+    """Available only in spa mode. The pump and heater pause for about 35 seconds."""
+
+    def __init__(self, coordinator: AquaConnectCoordinator, keys: list[Key], spa: Key) -> None:
+        super().__init__(coordinator, "Restart Spa Timer")
+        self._keys, self._spa = keys, spa
+
+    @property
+    def available(self) -> bool:
+        led = self.coordinator.data.leds[self._spa.index] if self.coordinator.data else None
+        return super().available and led in ("on", "blink")
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_restart_spa(self._keys, self._spa)
 
 
 class NextMode(AquaConnectEntity, ButtonEntity):

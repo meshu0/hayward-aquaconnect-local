@@ -23,10 +23,13 @@ Equipment is read from the box, so there is nothing to map.
 - **Pool / Spa / Spillover mode** sensors, one for each.
 - **Readings** from the display: temperatures, salt, chlorinator, filter speed, heater status.
   Each appears the first time the controller shows it, usually within a minute.
-- **Set Mode**: choose Pool, Spa or Spillover. The controller stops the pump while the valves move, and
-  it can take a few minutes to settle. A mode your controller does not offer gives an error.
+- **Set Mode**: choose Pool or Spa. The controller stops the pump while the valves move, and
+  it can take a few minutes to settle.
 - **Mode**: the current mode, as a sensor. In spa mode, **Spa Time Remaining** shows the
   controller's spa countdown.
+- **Restart Spa Timer**: gives a spa session its full time again, by leaving spa mode for about a second.
+  The pump and heater pause for about 35 seconds. Tested on one pool, where the pump stops while the valves
+  turn ("Filter Off Valve Change" enabled); without that setting it could pump spa water into the pool.
 - **Schedules**: the programmed run times, for example "10:15 AM – 10:00 PM at 80%", and
   **Next Change**, the time it next switches (the `action` attribute says on or off).
 - **Menu readings**: chlorinator status, cell voltage and current, spa percentage, super chlorinate, flow switch, cell

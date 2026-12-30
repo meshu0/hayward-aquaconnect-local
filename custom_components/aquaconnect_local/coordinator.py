@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Coroutine
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -38,7 +39,8 @@ SCAN_INTERVAL = timedelta(seconds=2)
 READING_TTL = 600  # e.g. pool temperature is not displayed while the pump is off
 # Reading a menu takes over the controller's display for 10-30 s, so do it sparingly.
 MENU_REFRESH = {"Settings": 6 * 3600, "Timers": 6 * 3600, "Diagnostic": 3600}
-MENU_CHECK = timedelta(minutes=15)  # how often to see if a refresh is due
+MENU_CHECK = timedelta(minutes=1)  # how often to see if a refresh is due
+MENU_RETRY = (50, 900)  # seconds to wait after the first failure, and after any more in a row
 MESSAGE_TTL = 150  # a few rotations
 CHECK_SYSTEM_DELAY = 10  # the light flashes for 2 s now and then without any message
 # The one water sensor sits in the pipe, so it is right only for the body the pump is circulating,
@@ -208,7 +210,9 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self.last_water: dict[str, tuple[float | str, datetime]] = {}  # last good readings
         self.setpoints: dict[str, Setpoint] = {}
         self._menu_values: dict[str, Reading] = {}  # kept until the menu is read again
-        self._menu_read: dict[str, float] = {}
+        self._menu_due: dict[str, float] = {}
+        self._menu_failures: dict[str, int] = {}
+        self._menu_lock = asyncio.Lock()  # a refresh can outlast the time between checks
         self.schedules: dict[str, list[Window]] = {}
         self.clock_offset: int | None = None  # minutes the controller is ahead of us
 
@@ -295,6 +299,9 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
     async def async_set_mode(self, keys: list[Key], target: Key) -> None:
         await self._command(self.client.set_mode(keys, target))
 
+    async def async_restart_spa(self, keys: list[Key], spa: Key) -> None:
+        await self._command(self.client.restart_spa(keys, spa))
+
     async def _command(self, action: Coroutine[Any, Any, Status]) -> None:
         try:
             status = await action
@@ -304,39 +311,45 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self.async_set_updated_data(status)
 
     async def async_refresh_menus(self, _now: datetime | None = None) -> None:
-        """Read the menus that are due. A failure is retried at the next check."""
-        for menu, interval in MENU_REFRESH.items():
-            read = self._menu_read.get(menu)
-            if read is not None and time.monotonic() - read < interval:
-                continue
-            try:
-                pages = await self.client.read_menu(menu)
-            except AquaConnectError as err:
-                _LOGGER.debug("%s menu not read: %s", menu, err)
-                continue
-            self._menu_read[menu] = time.monotonic()
-            for i, page in enumerate(pages):
-                if menu == "Settings" and (setpoint := parse_setpoint(page)):
-                    self.setpoints[setpoint.page] = setpoint
-                if found := parse_menu_reading(menu, page, i == 0):
-                    self._menu_values[found[0]] = found[1]
-                if menu == "Diagnostic" and i == 0:
-                    self._menu_values |= parse_cell(page)
-            if menu == "Timers":
-                self.schedules = parse_schedules(pages)
-            self.async_update_listeners()
+        """Read the menus that are due."""
+        async with self._menu_lock:
+            for menu, interval in MENU_REFRESH.items():
+                if time.monotonic() < self._menu_due.get(menu, 0):
+                    continue
+                try:
+                    pages = await self.client.read_menu(menu)
+                except AquaConnectError as err:
+                    _LOGGER.debug("%s menu not read: %s", menu, err)
+                    failures = self._menu_failures[menu] = self._menu_failures.get(menu, 0) + 1
+                    self._menu_due[menu] = time.monotonic() + MENU_RETRY[failures > 1]
+                    continue
+                self._menu_failures.pop(menu, None)
+                self._menu_due[menu] = time.monotonic() + interval
+                self._store_menu(menu, pages)
+                self.async_update_listeners()
+
+    def _store_menu(self, menu: str, pages: list[Status]) -> None:
+        for i, page in enumerate(pages):
+            if menu == "Settings" and (setpoint := parse_setpoint(page)):
+                self.setpoints[setpoint.page] = setpoint
+            if found := parse_menu_reading(menu, page, i == 0):
+                self._menu_values[found[0]] = found[1]
+            if menu == "Diagnostic" and i == 0:
+                self._menu_values |= parse_cell(page)
+        if menu == "Timers":
+            self.schedules = parse_schedules(pages)
 
     async def async_reread_menus(self) -> None:
-        self._menu_read.clear()
+        self._menu_due.clear()
         await self.async_refresh_menus()
-        if missed := MENU_REFRESH.keys() - self._menu_read.keys():
-            raise HomeAssistantError(f"Could not read: {', '.join(sorted(missed))}")
+        if self._menu_failures:
+            raise HomeAssistantError(f"Could not read: {', '.join(sorted(self._menu_failures))}")
 
     async def async_set_setpoint(self, page: str, target: int) -> None:
         try:
             self.setpoints[page] = await self.client.set_setpoint(page, target)
         except AquaConnectError as err:
-            self._menu_read.pop("Settings", None)  # value uncertain: read it again at the next check
+            self._menu_due.pop("Settings", None)  # value uncertain: read it again at the next check
             raise HomeAssistantError(str(err)) from err
         self.async_update_listeners()
 
