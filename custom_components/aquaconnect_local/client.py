@@ -99,6 +99,7 @@ class AquaConnectClient:
         self._session = session
         self.url = f"http://{host}"
         self._lock = asyncio.Lock()
+        self._stranded = False  # we failed to leave the menus last time
 
     async def _request(self, method: str, path: str, body: str | None = None) -> str:
         try:
@@ -168,15 +169,19 @@ class AquaConnectClient:
 
     async def _press_until(self, code: str, done, what: str) -> Status:
         """Press once and wait for the display to settle on a page that satisfies done()."""
-        await self._press(code)
-        last = None
-        for _ in range(12):
-            await asyncio.sleep(0.3)
-            status = await self._status()
-            page = (status.line1, status.line2)
-            if done(status) and page == last:
-                return status
-            last = page
+        # The box silently drops some presses (3 of about 35 in testing). An effect normally shows
+        # within a second, so after 4+ seconds without one it is safe to press once more:
+        # these keys show their exact result, unlike the equipment toggles.
+        for _attempt in range(2):
+            await self._press(code)
+            last = None
+            for _ in range(12):
+                await asyncio.sleep(0.3)
+                status = await self._status()
+                page = (status.line1, status.line2)
+                if done(status) and page == last:
+                    return status
+                last = page
         raise AquaConnectError(f"{what}: display shows '{status.line1} {status.line2}'")
 
     async def _menu(self, title: str) -> Status:
@@ -200,15 +205,21 @@ class AquaConnectClient:
         )
 
     async def _leave_menu(self) -> None:
-        try:
-            await self._menu("Default")
-        except AquaConnectError:
-            pass  # the controller leaves menus by itself after a while
+        for _ in range(3):
+            try:
+                await self._menu("Default")
+            except AquaConnectError:
+                continue
+            self._stranded = False
+            return
+        self._stranded = True
 
     async def setpoints(self) -> list[Setpoint]:
         """Read heater setpoints. Uses only MENU and RIGHT, which change nothing."""
         async with self._lock:
-            if (await self._status()).line2.lower().startswith(("menu", "+ to")):
+            status = await self._status()
+            idle = status.line1 == "Default"  # its title lingers after a menu visit
+            if not (idle or self._stranded) and status.line2.lower().startswith(("menu", "+ to")):
                 raise AquaConnectError("Someone is using the menus")
             found: list[Setpoint] = []
             try:

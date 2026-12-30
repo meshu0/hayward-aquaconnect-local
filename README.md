@@ -5,8 +5,9 @@ Home Assistant integration for the discontinued Hayward AquaConnect Home Network
 
 ## Install
 
-1. HACS → ⋮ → Custom repositories → add this repository as an **Integration**, then install it.
-   (Or copy `custom_components/aquaconnect_local` into your `config/custom_components`.)
+1. Copy `custom_components/aquaconnect_local` into your Home Assistant `config/custom_components`.
+   (HACS cannot install from a private repository. If this one is made public, add it under
+   HACS → ⋮ → Custom repositories as an **Integration** instead.)
 2. Restart Home Assistant.
 3. Settings → Devices & services → Add integration → **Hayward AquaConnect Local**.
 4. Enter the box's IP address. Give it a DHCP reservation so the address does not change.

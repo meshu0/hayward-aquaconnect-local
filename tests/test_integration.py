@@ -26,6 +26,8 @@ class Device:
         self.lcd = ("Pool Temp 74&#176F", "&nbsp;")
         self.menu = self.item = 0
         self.heat = {"Spa Heater1": 104, "Pool Heater1": 86}
+        self.drop = None  # ignore the next press of this key
+        self.drop_menu = 0  # ignore this many MENU presses made outside the title pages
         self.hijack = False  # someone presses RIGHT at the panel while we adjust
         self.stuck = self.down = self.press_times_out = False
 
@@ -42,6 +44,12 @@ class Device:
         return name, f'<span class="WBON">{value}</span>'
 
     def navigate(self, code):
+        if self.drop_menu and code == "02" and self.item:
+            self.drop_menu -= 1
+            return
+        if self.drop == code:
+            self.drop = None
+            return
         if code == "02":
             # 5 is the "Default Menu" title page, before the normal rotation resumes
             self.menu, self.item = self.menu % 5 + 1, 0
@@ -175,6 +183,26 @@ async def test_thermostats(hass, entry, device):
     device.heat["Pool Heater1"] = 64  # shown as Off
     await set_temp(hass, "pool", 66)
     assert device.heat["Pool Heater1"] == 66
+
+
+@pytest.mark.parametrize("lost", ["01", "02", "05"])
+async def test_lost_menu_press_is_repeated(entry, device, lost):
+    client = entry.runtime_data.client
+    device.menu, device.drop = 5, lost  # also starts on the lingering Default title
+    assert [s.value for s in await client.setpoints()] == [104, 86]
+    device.drop = lost
+    assert (await client.set_setpoint("Pool Heater1", 83)).value == 83
+    assert device.heat == {"Spa Heater1": 104, "Pool Heater1": 83} and device.drop is None
+
+
+@pytest.mark.parametrize("lost", [2, 6])
+async def test_menu_is_left_even_if_exit_presses_are_lost(entry, device, lost):
+    client = entry.runtime_data.client
+    device.drop_menu = lost
+    await client.setpoints()
+    assert device.menu == (5 if lost == 2 else 1)  # 6 lost: stranded in Settings
+    assert [s.value for s in await client.setpoints()] == [104, 86]  # not mistaken for a person
+    assert device.menu == 5
 
 
 async def test_adjusting_stops_if_the_page_changes(hass, entry, device):
