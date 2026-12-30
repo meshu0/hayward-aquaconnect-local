@@ -1,0 +1,260 @@
+"""Local HTTP client for the Hayward AquaConnect (AQ-CO-HOMENET). No Home Assistant imports."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import html
+import re
+
+import aiohttp
+
+MENU, RIGHT, MINUS, PLUS = "02", "01", "05", "06"
+_HEATER_PAGE = re.compile(r"(Pool|Spa) (Heater\s?\d?)", re.I)
+
+LED_STATES = {"3": None, "4": "off", "5": "on", "6": "blink"}
+
+_KEY_CELL = re.compile(
+    r"""<td[^>]*\bid="Key_(\d\d)"[^>]*WebsProcessKey\("(\w\w)"\)[^>]*>(.*?)</td>""",
+    re.I | re.S,
+)
+_STATUS = re.compile(r"<body[^>]*>(.*?)xxx(.*?)xxx\s*([3-6CDEFSTUVcdef]{12})\s*xxx", re.I | re.S)
+
+
+class AquaConnectError(Exception):
+    """The device could not be reached, or did not do what was asked."""
+
+
+@dataclass(frozen=True)
+class Key:
+    """One labelled indicator on the panel, and the button that drives it."""
+
+    index: int
+    code: str
+    name: str
+    shared: bool  # several indicators cycle through one button (Pool/Spa/Spillover)
+
+
+@dataclass(frozen=True)
+class Status:
+    line1: str
+    line2: str
+    leds: tuple[str | None, ...]
+    check_system: bool
+
+
+@dataclass(frozen=True)
+class Setpoint:
+    """A heater page in the Settings menu, for example 'Pool Heater1 / 86°F'."""
+
+    page: str
+    body: str  # Pool or Spa
+    heater: str  # name of the heater's own button
+    value: int | None  # None = Off
+    unit: str | None
+
+
+def parse_setpoint(status: Status) -> Setpoint | None:
+    if not (page := _HEATER_PAGE.fullmatch(status.line1)):
+        return None
+    if status.line2.lower() == "off":
+        value, unit = None, None
+    elif match := re.fullmatch(r"(\d+)\s*(°[FC])", status.line2, re.I):
+        value, unit = int(match[1]), match[2].upper()
+    else:
+        return None
+    return Setpoint(status.line1, page[1].title(), page[2].title(), value, unit)
+
+
+def _text(raw: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw)).split())
+
+
+def parse_keys(page: str) -> list[Key]:
+    """Read the panel layout from the device's own web page."""
+    cells = [(int(i), code.upper(), _text(name)) for i, code, name in _KEY_CELL.findall(page)]
+    cells = [c for c in cells if c[2] and c[1] not in ("00", "XX")]
+    codes = [c[1] for c in cells]
+    return [Key(i, code, name.title(), codes.count(code) > 1) for i, code, name in cells]
+
+
+def parse_status(page: str) -> Status:
+    """Decode display text and LEDs. Each LED character carries two states, one per nibble."""
+    if not (match := _STATUS.search(page)):
+        raise AquaConnectError("Unexpected status response")
+    line1, line2, raw = match.groups()
+    nibbles = "".join(f"{ord(char):02x}" for char in raw)
+    # The final nibble is a control flag, not an LED: 5/6 = Check System lit.
+    # ponytail: 4/6 also ask the browser to reload the layout; we only read it at setup.
+    return Status(
+        _text(line1),
+        _text(line2),
+        tuple(LED_STATES.get(n) for n in nibbles[:-1]),
+        nibbles[-1] in "56",
+    )
+
+
+class AquaConnectClient:
+    def __init__(self, session: aiohttp.ClientSession, host: str) -> None:
+        self._session = session
+        self.url = f"http://{host}"
+        self._lock = asyncio.Lock()
+
+    async def _request(self, method: str, path: str, body: str | None = None) -> str:
+        try:
+            async with self._session.request(
+                method,
+                f"{self.url}/{path}",
+                data=body,
+                headers={
+                    "Connection": "close",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                resp.raise_for_status()
+                return await resp.text(encoding="latin-1")
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise AquaConnectError(f"No usable answer from {self.url}: {err!r}") from err
+
+    async def _status(self) -> Status:
+        body = "Update Local Server&"
+        try:
+            return parse_status(await self._request("POST", "WNewSt.htm", body))
+        except AquaConnectError:  # one retry: reads are harmless, and the box is slow
+            return parse_status(await self._request("POST", "WNewSt.htm", body))
+
+    async def keys(self) -> list[Key]:
+        async with self._lock:
+            return parse_keys(await self._request("GET", ""))
+
+    async def status(self) -> Status:
+        async with self._lock:
+            return await self._status()
+
+    async def _press(self, code: str) -> None:
+        # Never retried: buttons toggle, so a repeat could undo the first press.
+        await self._request("POST", "WNewSt.htm", f"KeyId={code}&")
+
+    async def press(self, key: Key) -> None:
+        async with self._lock:
+            await self._press(key.code)
+
+    async def set_state(self, key: Key, on: bool, tries: int = 16, delay: float = 0.5) -> Status:
+        """Press at most once, then wait for the controller to confirm."""
+        async with self._lock:
+            status = await self._status()
+            led = status.leds[key.index]
+            if led is None:
+                raise AquaConnectError(f"{key.name}: current state unknown, button not pressed")
+            if (led != "off") == on:
+                return status
+            try:
+                await self._press(key.code)
+            except AquaConnectError:
+                pass  # the press may still have landed; the LED decides
+            for _ in range(tries):
+                await asyncio.sleep(delay)
+                status = await self._status()
+                led = status.leds[key.index]
+                if led is not None and (led != "off") == on:
+                    return status
+            raise AquaConnectError(
+                f"{key.name}: pressed once, but the controller still shows '{led}' "
+                f"({status.line1} {status.line2})"
+            )
+
+    # --- Settings menu. The caller holds the lock for the whole visit. ---
+
+    async def _press_until(self, code: str, done, what: str) -> Status:
+        """Press once and wait for the display to settle on a page that satisfies done()."""
+        await self._press(code)
+        last = None
+        for _ in range(12):
+            await asyncio.sleep(0.3)
+            status = await self._status()
+            page = (status.line1, status.line2)
+            if done(status) and page == last:
+                return status
+            last = page
+        raise AquaConnectError(f"{what}: display shows '{status.line1} {status.line2}'")
+
+    async def _menu(self, title: str) -> Status:
+        """MENU steps through the top-level menus; stop at the one named."""
+        status = await self._status()
+        for _ in range(7):
+            before = status.line1
+            status = await self._press_until(
+                MENU,
+                lambda s: s.line2.startswith("Menu") and s.line1 != before,
+                "MENU key had no effect",
+            )
+            if status.line1 == title:
+                return status
+        raise AquaConnectError(f"{title} menu not found")
+
+    async def _next_page(self, status: Status) -> Status:
+        before = (status.line1, status.line2)
+        return await self._press_until(
+            RIGHT, lambda s: (s.line1, s.line2) != before, "RIGHT key had no effect"
+        )
+
+    async def _leave_menu(self) -> None:
+        try:
+            await self._menu("Default")
+        except AquaConnectError:
+            pass  # the controller leaves menus by itself after a while
+
+    async def setpoints(self) -> list[Setpoint]:
+        """Read heater setpoints. Uses only MENU and RIGHT, which change nothing."""
+        async with self._lock:
+            if (await self._status()).line2.lower().startswith(("menu", "+ to")):
+                raise AquaConnectError("Someone is using the menus")
+            found: list[Setpoint] = []
+            try:
+                status = await self._menu("Settings")
+                for _ in range(16):
+                    status = await self._next_page(status)
+                    if setpoint := parse_setpoint(status):
+                        found.append(setpoint)
+                    elif found or status.line2.startswith("Menu"):
+                        break
+            finally:
+                await self._leave_menu()
+            return found
+
+    async def set_setpoint(self, page: str, target: int) -> Setpoint:
+        """Step a setpoint to target, checking the page and the value around every press."""
+        async with self._lock:
+            try:
+                status = await self._menu("Settings")
+                for _ in range(16):
+                    status = await self._next_page(status)
+                    if status.line1 == page:
+                        break
+                current = parse_setpoint(status)
+                if status.line1 != page or current is None:
+                    raise AquaConnectError(f"{page} not found in the Settings menu")
+                if current.value == target:
+                    return current
+                up = current.value is None or current.value < target
+                for _ in range(60):
+                    before = current.value
+                    status = await self._press_until(
+                        PLUS if up else MINUS,
+                        lambda s: s.line1 != page
+                        or ((new := parse_setpoint(s)) is not None and new.value != before),
+                        f"{page} did not change",
+                    )
+                    current = parse_setpoint(status)
+                    if status.line1 != page or current is None:
+                        raise AquaConnectError(f"Display left {page} while adjusting it")
+                    if current.value == target:
+                        return current
+                    if current.value is None or (current.value > target) == up:
+                        break  # wrapped, passed the target, or hit Off
+                    if before is not None and (current.value > before) != up:
+                        break
+                raise AquaConnectError(f"{page} stopped at {status.line2}, wanted {target}")
+            finally:
+                await self._leave_menu()

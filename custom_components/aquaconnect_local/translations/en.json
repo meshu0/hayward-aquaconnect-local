@@ -1,0 +1,23 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "description": "Enter the address of your AquaConnect. Equipment is detected automatically.",
+        "data": { "host": "IP address" }
+      },
+      "reconfigure": {
+        "description": "Enter the new address of your AquaConnect.",
+        "data": { "host": "IP address" }
+      }
+    },
+    "error": {
+      "cannot_connect": "No AquaConnect answered at that address.",
+      "invalid_host": "That is not a valid address.",
+      "not_aquaconnect": "Something answered at that address, but it is not an AquaConnect."
+    },
+    "abort": {
+      "already_configured": "This AquaConnect is already set up.",
+      "reconfigure_successful": "Address updated."
+    }
+  }
+}
