@@ -26,6 +26,7 @@ from .client import (
     AquaConnectClient,
     AquaConnectError,
     Key,
+    MenuInterrupted,
     Setpoint,
     Status,
     parse_setpoint,
@@ -311,13 +312,15 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         self.async_set_updated_data(status)
 
     async def async_refresh_menus(self, _now: datetime | None = None) -> None:
-        """Read the menus that are due."""
+        """Read the menus that are due. Stops if a command interrupts; the next check resumes."""
         async with self._menu_lock:
             for menu, interval in MENU_REFRESH.items():
                 if time.monotonic() < self._menu_due.get(menu, 0):
                     continue
                 try:
                     pages = await self.client.read_menu(menu)
+                except MenuInterrupted:
+                    return
                 except AquaConnectError as err:
                     _LOGGER.debug("%s menu not read: %s", menu, err)
                     failures = self._menu_failures[menu] = self._menu_failures.get(menu, 0) + 1
@@ -344,6 +347,8 @@ class AquaConnectCoordinator(DataUpdateCoordinator[Status]):
         await self.async_refresh_menus()
         if self._menu_failures:
             raise HomeAssistantError(f"Could not read: {', '.join(sorted(self._menu_failures))}")
+        if self._menu_due.keys() != MENU_REFRESH.keys():
+            raise HomeAssistantError("Interrupted by another command; the rest is read in a minute")
 
     async def async_set_setpoint(self, page: str, target: int) -> None:
         try:

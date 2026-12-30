@@ -40,7 +40,7 @@ Equipment is read from the box, so there is nothing to map.
 
 - Requires Home Assistant 2026.12 or newer.
 - The buttons are toggles, and the box ignores some presses. A switch reads the current state, presses
-  only if needed, and waits for the controller to confirm. It presses once more only after 8 seconds
+  only if needed, and waits for the controller to confirm. It presses once more only after 4 seconds
   without any change, then gives an error.
 - Check System must stay lit for 10 seconds to count; the light can flash briefly without a message.
 - A blinking indicator counts as on. The `indicator` attribute shows `on`, `off` or `blink`.
@@ -50,7 +50,7 @@ Equipment is read from the box, so there is nothing to map.
 - Other readings become unknown after 10 minutes off the display.
 - The heater switch enables or disables the heater; it does not mean the heater is firing.
 - Settings and schedules are read at startup and every 6 hours, diagnostics every hour. The
-  controller's display shows the menu meanwhile (10-30 seconds each), and commands wait their turn.
+  controller's display shows the menu meanwhile (10-30 seconds each). A command interrupts this, and takes a few seconds longer.
   Press **Refresh Settings and Schedules** after changing something at the panel.
 - The flow switch and cell temperature are therefore up to an hour old.
 - Next Change follows the controller's own clock, and is only known for every-day timers. It is what

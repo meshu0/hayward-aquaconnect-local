@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import html
 import re
@@ -25,6 +27,10 @@ _SELECTED = re.compile(r'<span class="WBON">(.*?)</span>', re.I | re.S)
 
 class AquaConnectError(Exception):
     """The device could not be reached, or did not do what was asked."""
+
+
+class MenuInterrupted(AquaConnectError):
+    """Menu reading stopped to let a command through."""
 
 
 @dataclass(frozen=True)
@@ -107,7 +113,21 @@ class AquaConnectClient:
         self._session = session
         self.url = f"http://{host}"
         self._lock = asyncio.Lock()
+        self._commands_waiting = 0
         self._stranded = False  # we failed to leave the menus last time
+
+    @asynccontextmanager
+    async def _command(self) -> AsyncIterator[None]:
+        """Hold the lock for something a person asked for; read_menu() makes way for it."""
+        self._commands_waiting += 1
+        try:
+            await self._lock.acquire()
+        finally:
+            self._commands_waiting -= 1
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     async def _request(self, method: str, path: str, body: str | None = None) -> str:
         try:
@@ -146,11 +166,11 @@ class AquaConnectClient:
         await self._request("POST", "WNewSt.htm", f"KeyId={code}&")
 
     async def press(self, key: Key) -> None:
-        async with self._lock:
+        async with self._command():
             await self._press(key.code)
 
     async def _press_and_check(
-        self, code: str, done, tries: int = 16, delay: float = 0.5
+        self, code: str, done, tries: int = 8, delay: float = 0.5
     ) -> Status | None:
         """Press once and wait for done(). None if the controller never showed it."""
         try:
@@ -171,14 +191,14 @@ class AquaConnectClient:
             led = status.leds[key.index]
             return led is not None and (led != "off") == on
 
-        async with self._lock:
+        async with self._command():
             status = await self._status()
             if status.leds[key.index] is None:
                 raise AquaConnectError(f"{key.name}: current state unknown, button not pressed")
             if done(status):
                 return status
             # The box drops about 1 press in 10. A press that lands shows within a second, so
-            # after 8 s of readings without a change it is safe to press once more.
+            # after 4 s of readings without a change it is safe to press once more.
             for _ in range(2):
                 if confirmed := await self._press_and_check(key.code, done):
                     return confirmed
@@ -190,7 +210,7 @@ class AquaConnectClient:
         def lit(status: Status) -> set[str]:
             return {k.name for k in keys if status.leds[k.index] in ("on", "blink")}
 
-        async with self._lock:
+        async with self._command():
             status = await self._status()
             if not (start := lit(status)):
                 raise AquaConnectError("Current mode unknown, button not pressed")
@@ -223,7 +243,7 @@ class AquaConnectClient:
         def in_spa(status: Status) -> bool:
             return lit(status) == {spa.name}
 
-        async with self._lock:
+        async with self._command():
             if not in_spa(await self._status()):
                 raise AquaConnectError("Not in spa mode, button not pressed")
             try:
@@ -307,6 +327,8 @@ class AquaConnectClient:
             try:
                 status = await self._menu(title)
                 for _ in range(60):
+                    if self._commands_waiting:
+                        raise MenuInterrupted(f"{title} menu: stopped for a command")
                     status = await self._next_page(status)
                     # Past the clock, Settings holds only installer pages (wireless pairing...).
                     if status.line2 == "Menu" or status.line1 == "Set Day and Time":
@@ -318,7 +340,7 @@ class AquaConnectClient:
 
     async def set_setpoint(self, page: str, target: int) -> Setpoint:
         """Step a setpoint to target, checking the page and the value around every press."""
-        async with self._lock:
+        async with self._command():
             try:
                 status = await self._menu("Settings")
                 for _ in range(16):
